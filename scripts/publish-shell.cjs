@@ -110,6 +110,10 @@ function ymlVersion(file) {
   fs.mkdirSync(OUT_DIR, { recursive: true });
   fs.writeFileSync(path.join(OUT_DIR, 'shell.json'), JSON.stringify(manifest, null, 2) + '\n');
   fs.writeFileSync(path.join(OUT_DIR, 'release-notes.md'), notesMd);
+  require('./check-secrets.cjs').assertClean(
+    [path.join(OUT_DIR, 'shell.json'), path.join(OUT_DIR, 'release-notes.md'), notesFile],
+    '外壳发布物'
+  );
 
   console.log('版本   ' + pkg.version + '（tag ' + TAG + '）');
   console.log('安装包 ' + gh.SETUP_NAME + '  ' + (size / 1024 / 1024).toFixed(1) + ' MB');

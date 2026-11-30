@@ -18,7 +18,8 @@
     "res:dry": "node scripts/publish-res.cjs --dry-run",
     "download:build": "node scripts/build-download.cjs",
     "preview:download": "node scripts/preview-download.cjs",
-    "feed:sync": "node scripts/sync-feed.cjs"
+    "feed:sync": "node scripts/sync-feed.cjs",
+    "check:secrets": "node scripts/check-secrets.cjs"
   },
   "devDependencies": {
     "electron": "^45.5.0",

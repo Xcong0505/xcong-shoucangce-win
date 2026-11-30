@@ -113,6 +113,9 @@ async function pruneOldZips(release, info) {
     }
   })(resDir);
 
+  /* 发布前凭据自检：资源包会整包进 GitHub Release，文本内容不得含密钥明文 */
+  require('./check-secrets.cjs').assertClean([resDir], '资源包');
+
   const zipName = 'res-' + version + '.zip';
   const outDir = path.join(ROOT, 'out');
   fs.mkdirSync(outDir, { recursive: true });

@@ -36,6 +36,9 @@ jobs:
       - name: Write repo into update-feed.json / package.json
         run: node scripts/sync-feed.cjs
 
+      - name: Secret scan (pre-flight)
+        run: node scripts/check-secrets.cjs
+
       - name: Read version
         id: version
         shell: bash
