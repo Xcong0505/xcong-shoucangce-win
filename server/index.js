@@ -1,0 +1,222 @@
+/* ============================================================
+   本地服务（仅回环）
+   - 静态托管 res\web（浏览器缓存策略与网页版 _headers 对齐）
+   - /api/* 分流：M1 全部转发正式 Cloudflare（镜像阶段），M2 起 collection/图片改直连
+   - 安全：Cookie 令牌 + Origin/Referer 双重校验，外部页面/浏览器打不开
+   - 在途写计数：关闭窗口时用它判断是否要等待保存完成
+   ============================================================ */
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { URL } = require('url');
+const { forward } = require('./forward');
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif', '.svg': 'image/svg+xml', '.ico': 'image/x-icon',
+  '.webp': 'image/webp', '.woff': 'font/woff', '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8'
+};
+
+/* 与网页 _headers 一致：/assets/* 30 天缓存；HTML/CSS/JS 每次复验 */
+const ASSET_CACHE = 'public, max-age=2592000';
+const CODE_CACHE = 'no-cache, must-revalidate';
+const MAX_BODY = 20 * 1024 * 1024;
+
+const BOOTSTRAP_HTML = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>小葱收藏册</title>
+<style>html,body{height:100%;margin:0}body{display:flex;align-items:center;justify-content:center;background:#EEF0F6;
+font:400 14px/1.7 "PingFang SC","Microsoft YaHei",sans-serif;color:#626D80}
+.c{max-width:420px;padding:32px;background:#FAFBFD;border-radius:24px;box-shadow:inset 0 0 0 1px #fff,0 20px 48px rgba(45,50,57,.12)}
+h1{margin:0 0 8px;font-size:20px;color:#222933}p{margin:0 0 12px}code{background:#EEF0F6;padding:1px 6px;border-radius:6px}</style>
+</head><body><div class="c"><h1>资源包缺失</h1>
+<p>本地还没有网页资源。开发时运行 <code>npm run dev:sync</code> 从网页版 dist 同步；正式版请重新安装应用。</p>
+<p>本地服务已启动，数据与设置不受影响。</p></div></body></html>`;
+
+function listenOnce(server, port) {
+  return new Promise((resolve, reject) => {
+    const onError = e => { server.removeListener('listening', onOk); reject(e); };
+    const onOk = () => { server.removeListener('error', onError); resolve(server.address().port); };
+    server.once('error', onError);
+    server.once('listening', onOk);
+    server.listen(port, '127.0.0.1');
+  });
+}
+
+function hasAuth(req, token) {
+  const c = req.headers.cookie || '';
+  return c.split(/;\s*/).includes('xc_shell=' + token);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', ch => {
+      size += ch.length;
+      if (size > MAX_BODY) { reject(new Error('body too large')); req.destroy(); return; }
+      chunks.push(ch);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+/**
+ * @param {object} opt
+ * @param {string} opt.webDir    res\web
+ * @param {number} opt.port      首选端口
+ * @param {string} opt.cfBase    转发目标
+ * @param {string} opt.token     会话 cookie 令牌（每次启动随机）
+ * @param {function} opt.log
+ * @param {number} [opt.timeoutMs]
+ */
+async function startServer(opt) {
+  const { webDir, cfBase, token, log = () => {} } = opt;
+  const timeoutMs = opt.timeoutMs || 60000;
+
+  let inflight = 0;
+  let actualPort = 0;
+  let closing = false;
+
+  async function handle(req, res) {
+    const t0 = Date.now();
+    const started = { status: 0 };
+
+    const done = () => {
+      started.status = res.statusCode;
+      log(`${req.method} ${req.url} ${res.statusCode} ${Date.now() - t0}ms`);
+    };
+    res.on('finish', done);
+
+    const fail = (code, msg) => {
+      res.writeHead(code, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(msg);
+    };
+
+    try {
+      if (!hasAuth(req, token)) return fail(403, 'forbidden: shell cookie required');
+
+      const u = new URL(req.url, 'http://127.0.0.1');
+      const pathname = decodeURIComponent(u.pathname);
+
+      if (pathname.startsWith('/api/')) {
+        // 来源校验（浏览器页面打不进来）：Origin 优先，其次 Referer
+        const self = `http://127.0.0.1:${actualPort}`;
+        const origin = req.headers.origin;
+        const referer = req.headers.referer;
+        if (origin) {
+          if (origin !== self) return fail(403, 'forbidden: bad origin');
+        } else if (referer) {
+          if (!referer.startsWith(self + '/')) return fail(403, 'forbidden: bad referer');
+        } else {
+          return fail(403, 'forbidden: missing origin/referer');
+        }
+
+        const isWrite = req.method === 'POST' && (pathname === '/api/collection' || pathname === '/api/config');
+        if (isWrite) inflight++;
+        try {
+          const body = (req.method === 'GET' || req.method === 'HEAD') ? null : await readBody(req);
+          const headers = {};
+          if (req.headers['content-type']) headers['content-type'] = req.headers['content-type'];
+          headers['accept'] = req.headers['accept'] || '*/*';
+
+          const r = await forward({
+            cfBase,
+            path: pathname + u.search,
+            method: req.method,
+            headers,
+            body,
+            timeoutMs
+          });
+
+          res.writeHead(r.status, {
+            'content-type': r.headers.get('content-type') || 'application/json; charset=utf-8',
+            'cache-control': 'no-store'
+          });
+          res.end(r.body);
+        } finally {
+          if (isWrite) inflight--;
+        }
+        return;
+      }
+
+      /* ---------- 静态文件 ---------- */
+      if (req.method !== 'GET' && req.method !== 'HEAD') return fail(405, 'method not allowed');
+
+      let rel = pathname === '/' ? '/index.html' : pathname;
+      const file = path.normalize(path.join(webDir, rel));
+      if (!file.startsWith(path.normalize(webDir + path.sep))) return fail(403, 'forbidden path');
+
+      let st = null;
+      try { st = fs.statSync(file); } catch (e) { /* 不存在 */ }
+
+      if (!st || !st.isFile()) {
+        if (rel === '/index.html') {
+          res.writeHead(200, { 'content-type': MIME['.html'], 'cache-control': CODE_CACHE });
+          return res.end(BOOTSTRAP_HTML);
+        }
+        return fail(404, 'not found');
+      }
+
+      const ext = path.extname(file).toLowerCase();
+      const cache = rel.startsWith('/assets/') ? ASSET_CACHE : CODE_CACHE;
+      res.writeHead(200, {
+        'content-type': MIME[ext] || 'application/octet-stream',
+        'cache-control': cache,
+        'content-length': st.size
+      });
+      if (req.method === 'HEAD') return res.end();
+      fs.createReadStream(file).pipe(res);
+    } catch (e) {
+      log(`ERROR ${req.method} ${req.url} ${e && e.message}`);
+      if (!res.headersSent) fail(500, 'internal error');
+      else res.end();
+    }
+  }
+
+  const server = http.createServer((req, res) => { handle(req, res); });
+
+  let port = opt.port;
+  let lastErr = null;
+  for (let i = 0; i < (opt.portTries || 10); i++) {
+    try {
+      actualPort = await listenOnce(server, port + i);
+      break;
+    } catch (e) {
+      lastErr = e;
+      if (e.code !== 'EADDRINUSE') throw e;
+    }
+  }
+  if (!actualPort) throw lastErr || new Error('no port available');
+
+  const self = `http://127.0.0.1:${actualPort}`;
+  log(`local server listening ${self} -> ${cfBase}`);
+
+  return {
+    port: actualPort,
+    url: self,
+    inflightCount: () => inflight,
+    /** 等所有在途写结束，超时返回 false */
+    async waitForIdle(maxMs) {
+      const t0 = Date.now();
+      while (inflight > 0 && Date.now() - t0 < maxMs) {
+        await new Promise(r => setTimeout(r, 100));
+      }
+      return inflight === 0;
+    },
+    close() {
+      if (closing) return;
+      closing = true;
+      try { server.close(); } catch (e) { /* 忽略 */ }
+    }
+  };
+}
+
+module.exports = { startServer };

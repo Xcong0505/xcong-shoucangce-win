@@ -1,0 +1,260 @@
+/* ============================================================
+   主进程：窗口 / 单实例 / 本地服务 / 快捷键 / 关闭等待在途写
+   ============================================================ */
+'use strict';
+
+const { app, BrowserWindow, Menu, dialog, session } = require('electron');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const C = require('./config');
+const P = require('./paths');
+const W = require('./window-state');
+
+const PKG = require('../package.json');
+const ARGS = new Set(process.argv.slice(1).filter(a => a.startsWith('--')));
+const SMOKE = ARGS.has('--smoke') || ARGS.has('--smoke-app');
+const DEEP_SMOKE = ARGS.has('--smoke-app');
+
+let win = null;
+let server = null;
+let forceClose = false;
+
+app.setAppUserModelId(C.APP_ID);
+
+/* 热更后的本地服务优先从 res\local-server 加载；没有则用安装包内副本 */
+function resolveServerEntry() {
+  const hot = path.join(P.localServerDir(), 'index.js');
+  if (fs.existsSync(hot)) return hot;
+  return path.join(__dirname, '..', 'server', 'index.js');
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!win) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
+
+  app.whenReady().then(boot).catch(err => {
+    P.log('boot failed: ' + (err && err.stack || err));
+    dialog.showErrorBox('小葱收藏册启动失败', String(err && err.message || err));
+    app.exit(1);
+  });
+}
+
+async function boot() {
+  P.ensureDirs();
+  Menu.setApplicationMenu(null);
+
+  const cfg = P.readConfig();
+  const token = crypto.randomBytes(16).toString('hex');
+  const { startServer } = require(resolveServerEntry());
+
+  server = await startServer({
+    webDir: P.webDir(),
+    port: Number(cfg.port) || C.DEFAULT_PORT,
+    cfBase: C.CF_BASE,
+    token,
+    log: P.log,
+    timeoutMs: C.FORWARD_TIMEOUT_MS
+  });
+
+  if (cfg.port !== server.port) P.writeConfig({ port: server.port });
+  P.writeCurrent(Object.assign(P.readCurrent(), {
+    shellVersion: PKG.version,
+    port: server.port,
+    updatedAt: new Date().toISOString()
+  }));
+
+  const state = W.loadState(cfg);
+
+  win = new BrowserWindow({
+    width: state.width,
+    height: state.height,
+    x: state.x,
+    y: state.y,
+    minWidth: C.WINDOW.minWidth,
+    minHeight: C.WINDOW.minHeight,
+    show: false,
+    title: '小葱收藏册',
+    backgroundColor: '#EEF0F6',
+    autoHideMenuBar: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false
+    }
+  });
+
+  if (state.maximized) win.maximize();
+
+  // 会话 cookie：只有本窗口带得动本地服务，外部浏览器打开 127.0.0.1 会被 403
+  await session.defaultSession.cookies.set({
+    url: server.url,
+    name: 'xc_shell',
+    value: token,
+    httpOnly: true,
+    sameSite: 'lax'
+  });
+
+  W.attach(win, patch => { P.writeConfig({ window: patch }); });
+
+  /* F5 刷新 / DevTools（正式版也保留，验收与排错用） */
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    const key = input.key;
+    if (key === 'F5' || ((input.control || input.meta) && key.toLowerCase() === 'r')) {
+      event.preventDefault();
+      win.reload();
+    } else if (key === 'F12' || ((input.control || input.meta) && input.shift && key.toLowerCase() === 'i')) {
+      event.preventDefault();
+      win.webContents.toggleDevTools();
+    }
+  });
+
+  win.webContents.on('did-fail-load', (e, code, desc, url) => {
+    P.log(`did-fail-load ${code} ${desc} ${url}`);
+    if (SMOKE) return finishSmoke(1, { error: `${code} ${desc}` });
+    dialog.showErrorBox('页面加载失败', `${desc}（${code}）\n${url}`);
+  });
+
+  /* 关闭时等待在途写：有未完成的保存先等，20s 封顶后询问 */
+  win.on('close', e => {
+    if (forceClose) return;
+    if (!server || server.inflightCount() === 0) return;
+    e.preventDefault();
+    waitThenClose();
+  });
+
+  const waitThenClose = async () => {
+    const idle = await server.waitForIdle(C.CLOSE_WAIT_MS);
+    if (idle) {
+      forceClose = true;
+      win.close();
+      return;
+    }
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'warning',
+      title: '有修改尚未保存',
+      message: '仍有修改正在保存到收藏表。',
+      detail: '继续等待会再等一会儿；强制退出可能丢失尚未保存的修改。',
+      buttons: ['继续等待', '强制退出'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true
+    });
+    if (response === 1) {
+      P.log('user forced close with in-flight writes');
+      forceClose = true;
+      win.close();
+    } else {
+      waitThenClose();
+    }
+  };
+
+  win.once('ready-to-show', () => { if (!SMOKE) win.show(); });
+
+  win.loadURL(server.url + '/');
+
+  if (SMOKE) {
+    if (ARGS.has('--smoke-window')) return runWindowSmoke();
+    runSmoke();
+  }
+}
+
+/* ---------- 冒烟模式：验证页面与控制台无致命错误，截图后退出 ---------- */
+async function runWindowSmoke() {
+  await new Promise(r => setTimeout(r, 800));
+  win.setBounds({ x: 120, y: 140, width: 1100, height: 720 });
+  await new Promise(r => setTimeout(r, 1200));   // 等去抖写盘
+  console.log('WINDOW_SMOKE bounds=' + JSON.stringify(win.getBounds()));
+  win.close();                                    // 走正常关闭路径，落盘窗口状态
+}
+
+async function runSmoke() {
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('load timeout')), 30000);
+      win.webContents.once('did-finish-load', () => { clearTimeout(timer); resolve(); });
+    });
+    // 隐藏窗口截图会得到空白，冒烟时短暂显示
+    if (!win.isVisible()) { win.showInactive(); await new Promise(r => setTimeout(r, 600)); }
+    await new Promise(r => setTimeout(r, 1200));
+
+    const info = await win.webContents.executeJavaScript(`(() => {
+      const card = document.querySelector('.lock-card');
+      const css = [...document.querySelectorAll('link[rel=stylesheet]')].map(l => l.href.split('/').pop());
+      const cover = document.querySelector('.lock-cover img');
+      return {
+        title: document.title,
+        hasLockCard: !!card,
+        lockWidth: card ? getComputedStyle(card).width : null,
+        stylesheets: css,
+        coverComplete: cover ? cover.complete : null,
+        coverW: cover ? cover.naturalWidth : null,
+        bounds: { x: window.screenX, y: window.screenY, w: window.outerWidth, h: window.outerHeight }
+      };
+    })()`);
+
+    let api = null;
+    try {
+      api = await win.webContents.executeJavaScript(`fetch('/api/collection?tab=%E7%94%B5%E5%BD%B1', {cache:'no-store'})
+        .then(async r => ({ status: r.status, bytes: (await r.arrayBuffer()).byteLength }))
+        .catch(e => ({ error: String(e && e.message || e) }))`);
+    } catch (e) {
+      api = { error: String(e && e.message || e) };
+    }
+
+    const img = await win.webContents.capturePage();
+    const outDir = path.join(app.getAppPath(), '.dev');
+    fs.mkdirSync(outDir, { recursive: true });
+    const png = path.join(outDir, 'smoke.png');
+    fs.writeFileSync(png, img.toPNG());
+
+    let appState = null;
+    let appShot = null;
+    if (DEEP_SMOKE) {
+      await win.webContents.executeJavaScript(`(() => {
+        const i = document.getElementById('lockPassword');
+        i.value = '4759';
+        document.getElementById('lockSubmit').click();
+        return true;
+      })()`);
+      const deadline = Date.now() + 60000;
+      while (Date.now() < deadline) {
+        appState = await win.webContents.executeJavaScript(`(() => ({
+          entered: document.getElementById('app') ? !document.getElementById('app').hidden : false,
+          cards: document.querySelectorAll('.ck-ticket').length
+        }))()`);
+        if (appState.entered && appState.cards > 0) break;
+        await new Promise(r => setTimeout(r, 500));
+      }
+      await new Promise(r => setTimeout(r, 1000));   // 等合成器把新帧画出来再截
+      const img2 = await win.webContents.capturePage();
+      appShot = path.join(outDir, 'smoke-app.png');
+      fs.writeFileSync(appShot, img2.toPNG());
+    }
+
+    const ok = info.hasLockCard && info.coverComplete === true && info.coverW > 0
+      && (!DEEP_SMOKE || (appState && appState.entered && appState.cards > 0));
+    finishSmoke(ok ? 0 : 1, { info, api, appState, screenshot: png, appScreenshot: appShot });
+  } catch (e) {
+    finishSmoke(1, { error: String(e && e.stack || e) });
+  }
+}
+
+function finishSmoke(code, payload) {
+  console.log('SMOKE_RESULT ' + JSON.stringify(payload));
+  try { if (server) server.close(); } catch (e) { /* 忽略 */ }
+  app.exit(code);
+}
+
+app.on('window-all-closed', () => app.quit());
+app.on('will-quit', () => { try { if (server) server.close(); } catch (e) { /* 忽略 */ } });

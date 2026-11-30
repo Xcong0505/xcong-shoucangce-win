@@ -1,0 +1,75 @@
+{
+  "name": "xiaocong-collection-win",
+  "productName": "小葱收藏册",
+  "version": "1.0.0",
+  "private": true,
+  "description": "小葱收藏册 Windows 桌面壳（Electron）",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "electron . --smoke",
+    "smoke:app": "electron . --smoke-app",
+    "dev:sync": "node scripts/dev-sync-web.cjs",
+    "dist": "electron-builder --win nsis --publish never",
+    "shell:prepare": "node scripts/publish-shell.cjs",
+    "shell:dry": "node scripts/publish-shell.cjs --dry-run",
+    "shell:publish": "node scripts/publish-shell.cjs --upload",
+    "res:pack": "node scripts/publish-res.cjs",
+    "res:dry": "node scripts/publish-res.cjs --dry-run",
+    "download:build": "node scripts/build-download.cjs",
+    "preview:download": "node scripts/preview-download.cjs",
+    "feed:sync": "node scripts/sync-feed.cjs"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.xiaocong.collection",
+    "productName": "小葱收藏册",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "electron/**/*",
+      "server/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "小葱收藏册-Setup.${ext}"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Xcong0505",
+        "repo": "xcong-shoucangce-win",
+        "releaseType": "release"
+      }
+    ],
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "小葱收藏册",
+      "uninstallDisplayName": "小葱收藏册",
+      "deleteAppDataOnUninstall": false,
+      "runAfterFinish": true,
+      "include": "build/installer.nsh"
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  }
+}

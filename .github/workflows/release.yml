@@ -1,0 +1,74 @@
+name: shell-release
+
+on:
+  push:
+    tags: ['shell-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: shell-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      # 唯一需要改的归属：仓库就是下载仓时直接用当前仓库；
+      # 「私有代码仓 + 公开下载仓」方案把这两个变量改成公开仓的 owner/repo 即可。
+      XC_GH_OWNER: ${{ github.repository_owner }}
+      XC_GH_REPO: ${{ github.event.repository.name || 'xcong-shoucangce-win' }}
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Write repo into update-feed.json / package.json
+        run: node scripts/sync-feed.cjs
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: echo "v=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Build installer (NSIS x64)
+        run: npm run dist
+
+      - name: Prepare shell.json + release notes
+        run: node scripts/publish-shell.cjs
+
+      - name: Create / update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: shell-v${{ steps.version.outputs.v }}
+          name: 小葱收藏册 ${{ steps.version.outputs.v }}
+          body_path: out/release-notes.md
+          prerelease: false
+          make_latest: 'true'
+          fail_on_unmatched_files: false
+          files: |
+            release/小葱收藏册-Setup.exe
+            release/小葱收藏册-Setup.exe.blockmap
+            release/latest.yml
+            out/shell.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Keep installer as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: |
+            release/小葱收藏册-Setup.exe
+            release/latest.yml
+          retention-days: 14

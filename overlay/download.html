@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#EEF0F6">
+<title>下载小葱收藏册 Windows 版</title>
+<link rel="icon" type="image/png" sizes="32x32" href="assets/icons/favicon-32.png?v=3.2.2.2">
+<style>
+  /* 版式沿用登录页：浅背景、居中卡片、封面破局压住面板 60px */
+  :root{
+    --c-title:#222933; --c-subtitle:#404A59; --c-text:#626D80; --c-muted:#8892A6;
+    --c-bg:#EEF0F6; --c-surface:#FAFBFD; --c-white:#fff;
+    --font:"PingFang SC","Microsoft YaHei","Helvetica Neue",Arial,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{min-height:100%}
+  body{
+    margin:0; padding:24px 16px; min-height:100vh;
+    display:flex; align-items:center; justify-content:center;
+    background:var(--c-bg); color:var(--c-text);
+    font:400 14px/1.6 var(--font);
+    -webkit-font-smoothing:antialiased;
+  }
+  .card{position:relative; width:360px; max-width:100%; padding-top:204px; flex:0 0 auto}
+  .cover{
+    position:absolute; top:0; left:50%; transform:translateX(-50%);
+    width:264px; height:264px; z-index:2; pointer-events:none;
+  }
+  .cover img{display:block; width:100%; height:100%}
+  .panel{
+    position:relative; z-index:1;
+    background:var(--c-surface); border-radius:24px;
+    box-shadow:inset 0 0 0 1px var(--c-white), 0 20px 48px rgba(45,50,57,.12);
+    padding:68px 40px 32px; text-align:center;
+  }
+  h1{margin:0; font:600 24px/24px var(--font); color:var(--c-title)}
+  .sub{margin:8px 0 0; font-size:14px; color:var(--c-muted)}
+  .meta{
+    margin:24px 0 0; padding:0; list-style:none; text-align:left;
+  }
+  .meta li{
+    display:flex; justify-content:space-between; gap:12px;
+    padding:11px 0; border-bottom:1px solid #EEF0F6;
+    font-size:13px;
+  }
+  .meta li:last-child{border-bottom:0}
+  .meta .k{color:var(--c-muted); flex:0 0 auto}
+  .meta .v{color:var(--c-title); font-weight:500; text-align:right; font-variant-numeric:tabular-nums}
+  .btn{
+    display:flex; align-items:center; justify-content:center;
+    width:100%; height:48px; margin-top:20px;
+    border-radius:16px; background:var(--c-title); color:var(--c-white);
+    font:600 16px/18px var(--font); text-decoration:none;
+    transition:background .12s ease, transform .06s ease;
+  }
+  .btn:hover{background:var(--c-subtitle)}
+  .btn:active{transform:translateY(1px)}
+  .alt{margin:12px 0 0; font-size:12px; line-height:18px; color:var(--c-muted); text-align:center}
+  .alt a{color:var(--c-text); text-decoration:underline; text-underline-offset:2px}
+  .tip{margin:16px 0 0; font-size:12px; line-height:18px; color:var(--c-muted)}
+  .tip b{font-weight:600; color:var(--c-text)}
+  .mobile-tip{display:none; margin:16px 0 0; padding:8px 12px; border-radius:12px;
+    background:var(--c-bg); font-size:12px; line-height:18px; color:var(--c-text)}
+  @media (max-width:720px){
+    body{align-items:flex-start; padding-top:32px}
+    .mobile-tip{display:block}
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="cover"><img src="assets/login-cover.png?v=3.2.2" alt="" width="264" height="264" draggable="false" fetchpriority="high"></div>
+    <div class="panel">
+      <h1>小葱收藏册</h1>
+      <p class="sub">Windows 桌面版</p>
+
+      <p class="mobile-tip">请在 Windows 电脑上打开本页下载安装。</p>
+
+      <ul class="meta">
+        <li><span class="k">最新版本</span><span class="v" id="metaVersion">—</span></li>
+        <li><span class="k">发布日期</span><span class="v" id="metaDate">—</span></li>
+        <li><span class="k">安装包大小</span><span class="v" id="metaSize">—</span></li>
+        <li><span class="k">系统要求</span><span class="v">Windows 11 x64</span></li>
+      </ul>
+
+      <a class="btn" id="btnDownload"
+         href="https://github.com/__GH_REPO__/releases/latest/download/小葱收藏册-Setup.exe">下载安装包</a>
+
+      <p class="alt" id="alt" hidden>
+        版本信息暂时读不到，也可直接前往
+        <a href="https://github.com/__GH_REPO__/releases/latest" target="_blank" rel="noopener">GitHub 下载页</a>。
+      </p>
+
+      <p class="tip">
+        安装包未签名，首次运行时可能出现 <b>「Windows 已保护你的电脑」</b>，
+        点「更多信息」→「仍要运行」即可。
+      </p>
+    </div>
+  </div>
+
+<script>
+(function () {
+  /* __GH_REPO__ 由 scripts/build-download.cjs 替换为 GitHub 的 owner/repo */
+  var REPO = '__GH_REPO__';
+  var API_BASE = 'https://api.github.com';
+  var SETUP = '小葱收藏册-Setup.exe';
+  var LATEST = 'https://github.com/' + REPO + '/releases/latest/download/' + encodeURIComponent(SETUP);
+  var KEY = 'xc.download.latest.v1';
+  var TTL = 60 * 60 * 1000; /* 匿名 API 限 60 次/小时/IP，页面缓存 1 小时 */
+
+  var btn = document.getElementById('btnDownload');
+  var alt = document.getElementById('alt');
+  btn.href = LATEST;
+
+  function setText(id, text) {
+    var el = document.getElementById(id);
+    if (el) el.textContent = text;
+  }
+  function mb(bytes) {
+    return (bytes / 1048576).toFixed(1) + ' MB';
+  }
+  function show(d) {
+    if (!d) return;
+    var ver = String(d.tag_name || '').replace(/^shell-v/i, '').replace(/^v/i, '');
+    if (ver) setText('metaVersion', 'v' + ver);
+    if (d.published_at) setText('metaDate', String(d.published_at).slice(0, 10));
+    var asset = (d.assets || []).filter(function (a) { return a && a.name === SETUP; })[0];
+    if (asset && asset.size) setText('metaSize', mb(asset.size));
+  }
+  function cached() {
+    try {
+      var o = JSON.parse(localStorage.getItem(KEY) || 'null');
+      if (o && o.t && (Date.now() - o.t) < TTL && o.d) return o.d;
+    } catch (e) {}
+    return null;
+  }
+  function save(d) {
+    try { localStorage.setItem(KEY, JSON.stringify({ t: Date.now(), d: d })); } catch (e) {}
+  }
+  function fail() {
+    if (alt) alt.hidden = false;
+  }
+
+  var hit = cached();
+  if (hit) { show(hit); return; }
+
+  if (!window.fetch) { fail(); return; }
+  fetch(API_BASE + '/repos/' + REPO + '/releases/latest', {
+    headers: { accept: 'application/vnd.github+json' }
+  })
+    .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(function (d) { show(d); save(d); })
+    .catch(function () { /* 读不到版本不影响下载：按钮已是固定最新直链 */ fail(); });
+})();
+</script>
+</body>
+</html>
