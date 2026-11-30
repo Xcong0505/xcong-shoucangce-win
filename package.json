@@ -1,7 +1,7 @@
 {
   "name": "xiaocong-collection-win",
   "productName": "小葱收藏册",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "小葱收藏册 Windows 桌面壳（Electron）",
   "main": "electron/main.js",
@@ -67,6 +67,8 @@
       "uninstallDisplayName": "小葱收藏册",
       "deleteAppDataOnUninstall": false,
       "runAfterFinish": true,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
       "include": "build/installer.nsh"
     }
   },
