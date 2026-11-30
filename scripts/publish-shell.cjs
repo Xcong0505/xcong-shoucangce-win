@@ -5,8 +5,10 @@
    --dry-run：不要求 latest.yml 存在，只打印将要发布的内容
 
    Release 资产（固定 tag = shell-v<版本>）：
-     小葱收藏册-Setup.exe      固定名，releases/latest/download 永远指最新
-     小葱收藏册-Setup.exe.blockmap   差分更新用（electron-builder 生成，可缺）
+     Xcong-Shoucangce-Setup.exe      固定名，releases/latest/download 永远指最新
+                                     （GitHub 会把资产名里的非 ASCII 字符直接删掉，
+                                      实测「小葱」会被剥成「-probe.txt」，故用 ASCII 名）
+     Xcong-Shoucangce-Setup.exe.blockmap   差分更新用（electron-builder 生成，可缺）
      latest.yml                electron-updater 的更新描述
      shell.json                版本/日期/大小/sha256/改版要点（固定名）
    用法：node scripts/publish-shell.cjs [--upload|--dry-run]
@@ -67,6 +69,16 @@ function ymlVersion(file) {
     const v = ymlVersion(latestYml);
     if (v && v !== pkg.version) {
       throw new Error('latest.yml 里的版本 ' + v + ' 与 package.json ' + pkg.version + ' 不一致，先重新打包');
+    }
+    /* 防御：electron-builder 在 Windows 上对非 ASCII artifactName 可能写歪 path，
+       与真实资产名不一致会让 electron-updater 404。这里统一改回固定资产名。 */
+    let yml = fs.readFileSync(latestYml, 'utf8');
+    const declared = (yml.match(/^path:\s*(.+)$/m) || [])[1];
+    const clean = declared ? declared.trim().replace(/^['"]|['"]$/g, '') : '';
+    if (clean && clean !== gh.SETUP_NAME) {
+      yml = yml.split(clean).join(gh.SETUP_NAME);
+      fs.writeFileSync(latestYml, yml);
+      console.warn('已改写 latest.yml 资产名：' + clean + ' → ' + gh.SETUP_NAME);
     }
   }
 

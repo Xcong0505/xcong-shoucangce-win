@@ -17,7 +17,7 @@ const PORT = Number(iPort >= 0 ? process.argv[iPort + 1] : 8765) || 8765;
 const FAIL_API = process.argv.includes('--fail');   // 验证 api.github.com 读不到时的兜底界面
 
 const MOCK_REPO = 'Xcong0505/xcong-shoucangce-win';
-const SETUP = '小葱收藏册-Setup.exe';
+const SETUP = 'Xcong-Shoucangce-Setup.exe';
 
 const page = fs.readFileSync(path.join(ROOT, 'overlay', 'download.html'), 'utf8')
   .split('__GH_REPO__').join(MOCK_REPO)

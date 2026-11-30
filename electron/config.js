@@ -5,7 +5,7 @@
 
 const feed = require('./update-feed.json');
 const REPO = feed.owner + '/' + feed.repo;
-const SETUP_NAME = '小葱收藏册-Setup.exe';
+const SETUP_NAME = 'Xcong-Shoucangce-Setup.exe';
 
 module.exports = {
   APP_ID: 'com.xiaocong.collection',

@@ -12,7 +12,7 @@ const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
 const FEED_FILE = path.join(ROOT, 'electron', 'update-feed.json');
-const SETUP_NAME = '小葱收藏册-Setup.exe';
+const SETUP_NAME = 'Xcong-Shoucangce-Setup.exe';
 
 /** 本机 .env.local（不进仓库），已存在的环境变量优先 */
 function loadEnvLocal() {
