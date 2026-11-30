@@ -71,6 +71,7 @@
     }
   },
   "dependencies": {
+    "adm-zip": "^0.5.18",
     "electron-updater": "^6.8.11"
   }
 }

@@ -11,7 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const P = require('../electron/paths');
 
-const INCLUDE = ['index.html', 'css', 'js', 'assets'];
+const INCLUDE = ['index.html', 'css', 'js', 'assets', 'VERSION'];
 
 function argValue(name) {
   const i = process.argv.indexOf(name);

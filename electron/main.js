@@ -3,7 +3,7 @@
    ============================================================ */
 'use strict';
 
-const { app, BrowserWindow, Menu, dialog, session } = require('electron');
+const { app, BrowserWindow, Menu, dialog, session, ipcMain } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -11,11 +11,14 @@ const crypto = require('crypto');
 const C = require('./config');
 const P = require('./paths');
 const W = require('./window-state');
+const R = require('./res-updater');
+const U = require('./updater');
 
 const PKG = require('../package.json');
 const ARGS = new Set(process.argv.slice(1).filter(a => a.startsWith('--')));
 const SMOKE = ARGS.has('--smoke') || ARGS.has('--smoke-app');
 const DEEP_SMOKE = ARGS.has('--smoke-app');
+const UPDATE_SMOKE = ARGS.has('--smoke-update');
 
 let win = null;
 let server = null;
@@ -61,6 +64,16 @@ async function boot() {
   P.ensureDirs();
   ensureFeishuTemplate();
   Menu.setApplicationMenu(null);
+
+  /* 外壳版本变化（通道 A 更新）→ 本次启动清掉网页的「记住密码」（PRD §6.2）；
+     资源包更新不触发（只认 PKG.version） */
+  const cfg0 = P.readConfig();
+  const shellChanged = !!cfg0.shellVersion && cfg0.shellVersion !== PKG.version;
+  ipcMain.on('xc:boot', e => { e.returnValue = { clearLogin: shellChanged }; });
+  if (shellChanged) P.log('外壳版本 ' + cfg0.shellVersion + ' → ' + PKG.version + '，已清除记住密码');
+
+  /* 通道 B：先应用/回滚上次准备好的资源包，再起本地服务 */
+  R.applyPendingRes();
 
   const cfg = P.readConfig();
   const token = crypto.randomBytes(16).toString('hex');
@@ -110,7 +123,8 @@ async function boot() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      spellcheck: false
+      spellcheck: false,
+      preload: path.join(__dirname, 'preload.js')
     }
   });
 
@@ -180,7 +194,17 @@ async function boot() {
     }
   };
 
-  win.once('ready-to-show', () => { if (!SMOKE) win.show(); });
+  win.once('ready-to-show', () => { if (!SMOKE && !UPDATE_SMOKE) win.show(); });
+
+  /* 页面加载完成：落外壳版本、确认资源包健康，再起两条更新通道的后台检查 */
+  win.webContents.once('did-finish-load', () => {
+    P.writeConfig({ shellVersion: PKG.version });
+    R.markResHealthy(win).catch(() => {});
+    const wantA = (!SMOKE && !UPDATE_SMOKE) || process.env.XC_FAKE_UPDATE === '1';
+    const wantB = (!SMOKE && !UPDATE_SMOKE) || !!process.env.XC_RES_MANIFEST;
+    if (wantA) { U.init(win); U.scheduleCheck(); }
+    if (wantB) R.scheduleResCheck(PKG.version);
+  });
 
   win.loadURL(server.url + '/');
 
@@ -188,6 +212,7 @@ async function boot() {
     if (ARGS.has('--smoke-window')) return runWindowSmoke();
     runSmoke();
   }
+  if (UPDATE_SMOKE) runUpdateSmoke();
 }
 
 /* ---------- 冒烟模式：验证页面与控制台无致命错误，截图后退出 ---------- */
@@ -220,6 +245,7 @@ async function runSmoke() {
         stylesheets: css,
         coverComplete: cover ? cover.complete : null,
         coverW: cover ? cover.naturalWidth : null,
+        loginRemembered: !!localStorage.getItem('collectionLibrary.access'),
         bounds: { x: window.screenX, y: window.screenY, w: window.outerWidth, h: window.outerHeight }
       };
     })()`);
@@ -268,6 +294,55 @@ async function runSmoke() {
     finishSmoke(ok ? 0 : 1, { info, api, appState, screenshot: png, appScreenshot: appShot });
   } catch (e) {
     finishSmoke(1, { error: String(e && e.stack || e) });
+  }
+}
+
+/* ---------- 更新弹窗冒烟（模拟模式）：验证注入弹窗、跳过、下载进度与安装态 ---------- */
+async function runUpdateSmoke() {
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('load timeout')), 30000);
+      win.webContents.once('did-finish-load', () => { clearTimeout(timer); resolve(); });
+    });
+    if (!win.isVisible()) { win.showInactive(); await sleep(600); }
+    U.init(win);
+    await sleep(400);
+
+    U.simulatePrompt({ version: '1.0.1', notes: ['外壳：新增双通道更新', '外壳：更新后可跳过'] });
+    await sleep(500);
+    const first = await win.webContents.executeJavaScript(`(() => {
+      const m = document.querySelector('.xc-upd-mask');
+      return {
+        visible: !!(m && m.isConnected),
+        hasPrimary: !!document.querySelector('.xc-upd-primary'),
+        text: m ? m.innerText.slice(0, 300) : ''
+      };
+    })()`);
+
+    // 跳过：弹窗应立即消失
+    await win.webContents.executeJavaScript("document.querySelector('.xc-upd-mask button').click(); true");
+    await sleep(350);
+    const afterSkip = await win.webContents.executeJavaScript("(() => !!document.querySelector('.xc-upd-mask'))()");
+
+    // 再弹一次 → 更新：走模拟下载进度，最终停在「正在安装」
+    U.simulatePrompt({ version: '1.0.1', notes: ['外壳：新增双通道更新'] });
+    await sleep(400);
+    await win.webContents.executeJavaScript("document.querySelector('.xc-upd-primary').click(); true");
+    await sleep(1700);
+    const afterUpdate = await win.webContents.executeJavaScript(`(() => {
+      const m = document.querySelector('.xc-upd-mask');
+      return { visible: !!(m && m.isConnected), text: m ? m.innerText.slice(0, 200) : '' };
+    })()`);
+
+    const ok = first.visible && first.hasPrimary
+      && first.text.indexOf('1.0.1') >= 0 && first.text.indexOf('双通道') >= 0
+      && afterSkip === false
+      && afterUpdate.visible && afterUpdate.text.indexOf('正在安装') >= 0
+      && U.getFakeState() === 'installing';
+    finishSmoke(ok ? 0 : 1, { mode: 'update-sim', first, afterSkip, afterUpdate, fakeState: U.getFakeState() });
+  } catch (e) {
+    finishSmoke(1, { mode: 'update-sim', error: String(e && e.stack || e) });
   }
 }
 

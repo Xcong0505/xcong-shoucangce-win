@@ -31,7 +31,7 @@ const dist = path.resolve(arg('--dist', path.join(ROOT, '..', '收藏库-网页�
 const minShell = arg('--min-shell', pkg.version);
 const keep = Math.max(2, parseInt(arg('--keep', '3'), 10) || 3);
 
-const WEB_INCLUDE = ['index.html', 'css', 'js', 'assets'];
+const WEB_INCLUDE = ['index.html', 'css', 'js', 'assets', 'VERSION'];   // VERSION 供外壳读已安装资源包版本
 const SERVER_INCLUDE = ['index.js', 'forward.js', 'local-api.js', 'cf-globals.js', 'adapters'];
 const FN_INCLUDE = ['collection', 'cover', 'tagicon'];   // 直连飞书，网页端 functions/api 原文件
 
