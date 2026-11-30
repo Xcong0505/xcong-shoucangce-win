@@ -32,7 +32,8 @@ const minShell = arg('--min-shell', pkg.version);
 const keep = Math.max(2, parseInt(arg('--keep', '3'), 10) || 3);
 
 const WEB_INCLUDE = ['index.html', 'css', 'js', 'assets'];
-const SERVER_INCLUDE = ['index.js', 'forward.js', 'adapters'];
+const SERVER_INCLUDE = ['index.js', 'forward.js', 'local-api.js', 'cf-globals.js', 'adapters'];
+const FN_INCLUDE = ['collection', 'cover', 'tagicon'];   // 直连飞书，网页端 functions/api 原文件
 
 function copyInto(src, dst) {
   const st = fs.statSync(src);
@@ -90,6 +91,16 @@ async function pruneOldZips(release, info) {
     const src = path.join(ROOT, 'server', name);
     if (!fs.existsSync(src)) continue;
     copyInto(src, path.join(resDir, 'local-server', name));
+  }
+
+  /* 直连飞书：functions/api/*.js 是 ESM，按 .mjs 落地供本地服务动态 import */
+  const functionsSrc = path.join(path.dirname(dist), 'functions', 'api');
+  const fnDir = path.join(resDir, 'local-server', 'functions');
+  fs.mkdirSync(fnDir, { recursive: true });
+  for (const name of FN_INCLUDE) {
+    const src = path.join(functionsSrc, name + '.js');
+    if (!fs.existsSync(src)) { console.warn('跳过缺失函数：' + name); continue; }
+    fs.copyFileSync(src, path.join(fnDir, name + '.mjs'));
   }
 
   // 统计

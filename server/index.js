@@ -1,7 +1,8 @@
 /* ============================================================
    本地服务（仅回环）
    - 静态托管 res\web（浏览器缓存策略与网页版 _headers 对齐）
-   - /api/* 分流：M1 全部转发正式 Cloudflare（镜像阶段），M2 起 collection/图片改直连
+   - /api/* 分流：collection / cover / tagicon 本机直连飞书（M2）；
+     其余（search / config 等）转发正式 Cloudflare；直连不可用时自动回落转发
    - 安全：Cookie 令牌 + Origin/Referer 双重校验，外部页面/浏览器打不开
    - 在途写计数：关闭窗口时用它判断是否要等待保存完成
    ============================================================ */
@@ -12,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
 const { forward } = require('./forward');
+const { createLocalApi } = require('./local-api');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -76,10 +78,23 @@ function readBody(req) {
  * @param {string} opt.token     会话 cookie 令牌（每次启动随机）
  * @param {function} opt.log
  * @param {number} [opt.timeoutMs]
+ * @param {function} [opt.feishu]        () => { appId, appSecret, appToken }；给了才启用直连
+ * @param {function} [opt.saveAppToken]  直连时把 CF 的 app_token 缓存回 config.json
+ * @param {string} [opt.functionsDir]    资源包里的 functions/*.mjs
  */
 async function startServer(opt) {
   const { webDir, cfBase, token, log = () => {} } = opt;
   const timeoutMs = opt.timeoutMs || 60000;
+
+  const localApi = opt.feishu
+    ? createLocalApi({
+        feishu: opt.feishu,
+        saveAppToken: opt.saveAppToken,
+        functionsDir: opt.functionsDir || path.join(__dirname, 'functions'),
+        cfBase,
+        log
+      })
+    : null;
 
   let inflight = 0;
   let actualPort = 0;
@@ -123,6 +138,23 @@ async function startServer(opt) {
         if (isWrite) inflight++;
         try {
           const body = (req.method === 'GET' || req.method === 'HEAD') ? null : await readBody(req);
+
+          /* 先试本机直连飞书；null 表示不接（未配置/无函数文件/熔断），转发 CF */
+          let local = null;
+          if (localApi) {
+            try {
+              local = await localApi.handle({ req, pathname, rawBody: body, port: actualPort });
+            } catch (e) {
+              log('local-api error: ' + (e && e.message));
+              local = null;
+            }
+          }
+          if (local) {
+            res.writeHead(local.status, local.headers);
+            res.end(local.body);
+            return;
+          }
+
           const headers = {};
           if (req.headers['content-type']) headers['content-type'] = req.headers['content-type'];
           headers['accept'] = req.headers['accept'] || '*/*';

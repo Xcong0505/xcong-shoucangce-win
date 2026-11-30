@@ -30,6 +30,15 @@ function resolveServerEntry() {
   return path.join(__dirname, '..', 'server', 'index.js');
 }
 
+/* 首次运行在 data\config.json 建飞书凭证模板；只建字段，不覆盖已有值 */
+function ensureFeishuTemplate() {
+  const cfg = P.readConfig();
+  if (!cfg.feishu || typeof cfg.feishu !== 'object') {
+    P.writeConfig({ feishu: { app_id: '', app_secret: '', cachedAppToken: '' } });
+    P.log('已生成 data\\config.json 的 feishu 凭证模板（app_id / app_secret）');
+  }
+}
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -50,6 +59,7 @@ if (!gotLock) {
 
 async function boot() {
   P.ensureDirs();
+  ensureFeishuTemplate();
   Menu.setApplicationMenu(null);
 
   const cfg = P.readConfig();
@@ -62,7 +72,18 @@ async function boot() {
     cfBase: C.CF_BASE,
     token,
     log: P.log,
-    timeoutMs: C.FORWARD_TIMEOUT_MS
+    timeoutMs: C.FORWARD_TIMEOUT_MS,
+    /* M2 直连飞书：凭证由用户填 data\config.json，shell 只读不打印 */
+    feishu: () => {
+      const f = (P.readConfig().feishu) || {};
+      return { appId: f.app_id || '', appSecret: f.app_secret || '', appToken: f.cachedAppToken || '' };
+    },
+    /* 配置链接跟随 CF：把读到的 app_token 缓存回本机，离线时也能直连 */
+    saveAppToken: t => {
+      const c = P.readConfig();
+      P.writeConfig({ feishu: Object.assign({}, c.feishu || {}, { cachedAppToken: t }) });
+    },
+    functionsDir: path.join(P.localServerDir(), 'functions')
   });
 
   if (cfg.port !== server.port) P.writeConfig({ port: server.port });
