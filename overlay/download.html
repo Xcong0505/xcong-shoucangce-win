@@ -107,7 +107,10 @@
   var SETUP = 'Xcong-Shoucangce-Setup.exe';
   var LATEST = 'https://github.com/' + REPO + '/releases/latest/download/' + encodeURIComponent(SETUP);
   var KEY = 'xc.download.latest.v1';
-  var TTL = 60 * 60 * 1000; /* 匿名 API 限 60 次/小时/IP，页面缓存 1 小时 */
+  /* 版本号必须随发布立刻跟随：打开页面先用缓存出首屏，同时无条件请求一次最新数据。
+     缓存不再拦截请求；TTL 只表示「接口失败时缓存还能信多久」，到期才提示去 GitHub。
+     匿名 API 限 60 次/小时/IP，加 cache:'no-cache' 让浏览器走 ETag 条件请求（304 不计额度）。 */
+  var TTL = 10 * 60 * 1000;
 
   var btn = document.getElementById('btnDownload');
   var alt = document.getElementById('alt');
@@ -128,10 +131,10 @@
     var asset = (d.assets || []).filter(function (a) { return a && a.name === SETUP; })[0];
     if (asset && asset.size) setText('metaSize', mb(asset.size));
   }
-  function cached() {
+  function read() {
     try {
       var o = JSON.parse(localStorage.getItem(KEY) || 'null');
-      if (o && o.t && (Date.now() - o.t) < TTL && o.d) return o.d;
+      if (o && o.d) return o;
     } catch (e) {}
     return null;
   }
@@ -142,16 +145,20 @@
     if (alt) alt.hidden = false;
   }
 
-  var hit = cached();
-  if (hit) { show(hit); return; }
+  /* stale-while-revalidate：缓存不论新旧都先画出来（不白屏），随后一定发请求刷新 */
+  var cache = read();
+  if (cache) show(cache.d);
 
-  if (!window.fetch) { fail(); return; }
+  if (!window.fetch) { if (!cache || (Date.now() - cache.t) >= TTL) fail(); return; }
   fetch(API_BASE + '/repos/' + REPO + '/releases/latest', {
-    headers: { accept: 'application/vnd.github+json' }
+    headers: { accept: 'application/vnd.github+json' },
+    cache: 'no-cache'
   })
     .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
     .then(function (d) { show(d); save(d); })
-    .catch(function () { /* 读不到版本不影响下载：按钮已是固定最新直链 */ fail(); });
+    .catch(function () { /* 读不到版本不影响下载：按钮已是固定最新直链 */
+      if (!cache || (Date.now() - cache.t) >= TTL) fail();
+    });
 })();
 </script>
 </body>
