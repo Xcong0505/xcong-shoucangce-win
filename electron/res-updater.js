@@ -114,13 +114,29 @@ async function markResHealthy(win, timeoutMs) {
 }
 
 /* ---------- 网络 ---------- */
-async function fetchBuf(url, ms) {
+async function fetchBuf(url, ms, onProgress) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), ms);
   try {
     const r = await fetch(url, { redirect: 'follow', signal: ac.signal, cache: 'no-store' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    return Buffer.from(await r.arrayBuffer());
+    const total = Number(r.headers.get('content-length')) || 0;
+    const chunks = [];
+    let size = 0;
+    if (r.body && typeof r.body.getReader === 'function') {
+      const reader = r.body.getReader();
+      for (;;) {
+        const step = await reader.read();
+        if (step.done) break;
+        chunks.push(step.value);
+        size += step.value.length;
+        if (onProgress) onProgress(size, total);
+      }
+      return Buffer.concat(chunks);
+    }
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (onProgress) onProgress(buf.length, total);
+    return buf;
   } finally { clearTimeout(timer); }
 }
 
@@ -145,8 +161,10 @@ function extractRes(zipPath, target) {
   }
 }
 
-/** 后台检查并预备新资源包；返回状态供日志/冒烟断言 */
-async function checkAndPrepare(shellVersion) {
+/** 后台检查并预备新资源包；返回状态供日志/冒烟断言。
+   opts.onProgress(bytes, total)：资源包下载进度（首启加载页用） */
+async function checkAndPrepare(shellVersion, opts) {
+  const onProgress = (opts && opts.onProgress) || null;
   const manifestUrl = process.env.XC_RES_MANIFEST || C.RES_MANIFEST_URL;
   const manifest = JSON.parse((await fetchBuf(manifestUrl, 15000)).toString('utf8'));
   for (const k of ['version', 'size', 'sha256', 'url']) {
@@ -167,7 +185,7 @@ async function checkAndPrepare(shellVersion) {
   const zipPath = path.join(updatesDir, 'res-' + String(manifest.version).replace(/^v/i, '') + '.zip');
 
   P.log('资源包下载中：' + manifest.version + '（' + (manifest.size / 1024).toFixed(0) + ' KB）');
-  const buf = await fetchBuf(manifest.url, 180000);
+  const buf = await fetchBuf(manifest.url, 180000, onProgress);
   try {
     if (Number(manifest.size) && buf.length !== Number(manifest.size)) {
       throw new Error('大小不符：' + buf.length + ' ≠ ' + manifest.size);

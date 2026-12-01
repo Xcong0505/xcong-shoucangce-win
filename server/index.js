@@ -32,14 +32,27 @@ const ASSET_CACHE = 'public, max-age=2592000';
 const CODE_CACHE = 'no-cache, must-revalidate';
 const MAX_BODY = 20 * 1024 * 1024;
 
+/* 首启加载页：res\web 缺失时由外壳主进程驱动下载资源包（electron/bootstrap.js），
+   本页只负责展示进度与重试；不向用户暴露"资源包缺失/重新安装"等内部说法。
+   开发提示（npm run dev:sync）只在开发模式（electron 直接跑源码）出现。 */
 const BOOTSTRAP_HTML = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>小葱收藏册</title>
 <style>html,body{height:100%;margin:0}body{display:flex;align-items:center;justify-content:center;background:#EEF0F6;
 font:400 14px/1.7 "PingFang SC","Microsoft YaHei",sans-serif;color:#626D80}
-.c{max-width:420px;padding:32px;background:#FAFBFD;border-radius:24px;box-shadow:inset 0 0 0 1px #fff,0 20px 48px rgba(45,50,57,.12)}
-h1{margin:0 0 8px;font-size:20px;color:#222933}p{margin:0 0 12px}code{background:#EEF0F6;padding:1px 6px;border-radius:6px}</style>
-</head><body><div class="c"><h1>资源包缺失</h1>
-<p>本地还没有网页资源。开发时运行 <code>npm run dev:sync</code> 从网页版 dist 同步；正式版请重新安装应用。</p>
-<p>本地服务已启动，数据与设置不受影响。</p></div></body></html>`;
+.c{max-width:420px;padding:36px 40px;background:#FAFBFD;border-radius:24px;box-shadow:inset 0 0 0 1px #fff,0 20px 48px rgba(45,50,57,.12);text-align:center}
+h1{margin:0 0 20px;font-size:20px;color:#222933}
+.row{display:flex;align-items:center;justify-content:center;gap:10px;min-height:24px}
+.spin{width:16px;height:16px;border-radius:50%;border:2px solid #D8DEE8;border-top-color:#626D80;flex:none;
+animation:xcbs 1s linear infinite}
+@keyframes xcbs{to{transform:rotate(360deg)}}
+#xc-bs-retry{margin-top:16px;padding:8px 28px;font:400 14px/1.5 "PingFang SC","Microsoft YaHei",sans-serif;color:#fff;
+background:#626D80;border:none;border-radius:12px;cursor:pointer}
+#xc-bs-retry:hover{background:#57616F}
+.dev{margin-top:16px;font-size:12px;color:#8A94A6}</style>
+</head><body><div class="c"><h1>小葱收藏册</h1>
+<div class="row"><span class="spin" id="xc-bs-spin"></span><span id="xc-bs-status">正在准备界面资源…</span></div>
+<button id="xc-bs-retry" hidden onclick="if(window.xcShell&&xcShell.bootstrapRetry)xcShell.bootstrapRetry()">重试</button>
+${process.defaultApp ? '<p class="dev">开发模式：也可以运行 <code>npm run dev:sync</code> 从网页版 dist 同步资源。</p>' : ''}
+</div></body></html>`;
 
 function listenOnce(server, port) {
   return new Promise((resolve, reject) => {

@@ -32,7 +32,7 @@ module.exports = {
   WINDOW: {
     width: 1280,
     height: 800,
-    minWidth: 960,
+    minWidth: 500,
     minHeight: 640
   },
 

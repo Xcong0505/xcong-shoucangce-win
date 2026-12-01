@@ -13,6 +13,9 @@ const P = require('./paths');
 const W = require('./window-state');
 const R = require('./res-updater');
 const U = require('./updater');
+const Offline = require('./offline');
+const CacheCap = require('./cache-cap');
+const createBootstrap = require('./bootstrap');
 
 const PKG = require('../package.json');
 const ARGS = new Set(process.argv.slice(1).filter(a => a.startsWith('--')));
@@ -20,9 +23,52 @@ const SMOKE = ARGS.has('--smoke') || ARGS.has('--smoke-app');
 const DEEP_SMOKE = ARGS.has('--smoke-app');
 const UPDATE_SMOKE = ARGS.has('--smoke-update');
 
+/* Chromium 磁盘缓存上限 1GB（PRD §2.3）：必须在 app ready 之前设置 */
+app.commandLine.appendSwitch('disk-cache-size', String(1024 * 1024 * 1024));
+
 let win = null;
 let server = null;
 let forceClose = false;
+let onlineTimer = null;
+let offlineNow = false;
+let bootstrapping = false;   // 首启加载页阶段：真实页面还没就绪
+let bootstrap = null;
+let pageReadyRan = false;
+
+/* 离线在线探测：经本地服务打 /api/config（只读、走转发），失败视为离线。
+   状态翻转才动提示条并记日志；30 秒一探测，流量可忽略。 */
+function probeOnline() {
+  if (!win || win.isDestroyed() || bootstrapping) return;
+  win.webContents.executeJavaScript(
+    "fetch('/api/config',{cache:'no-store'}).then(r=>r.ok).catch(()=>false)", true
+  ).then(online => {
+    if (online === !offlineNow) return;             // 状态没翻，不动
+    offlineNow = !online;
+    if (offlineNow) {
+      P.log('检测到离线：显示提示条');
+      Offline.show(win.webContents).catch(() => {});
+    } else {
+      P.log('恢复在线：移除提示条');
+      Offline.hide(win.webContents).catch(() => {});
+    }
+  }).catch(() => {});
+}
+
+function startOnlineMonitor() {
+  stopOnlineMonitor();
+  const interval = Number(process.env.XC_PROBE_MS) > 0 ? Number(process.env.XC_PROBE_MS) : 30000;
+  onlineTimer = setInterval(probeOnline, interval);
+  probeOnline();
+}
+
+function stopOnlineMonitor() {
+  if (onlineTimer) { clearInterval(onlineTimer); onlineTimer = null; }
+}
+
+/* res\web\VERSION（如 v3.3.2）：随 xc:boot 下发给 preload 做版本对齐 */
+function readWebVersion() {
+  try { return fs.readFileSync(path.join(P.webDir(), 'VERSION'), 'utf8').trim(); } catch (e) { return ''; }
+}
 
 app.setAppUserModelId(C.APP_ID);
 
@@ -66,14 +112,23 @@ async function boot() {
   Menu.setApplicationMenu(null);
 
   /* 外壳版本变化（通道 A 更新）→ 本次启动清掉网页的「记住密码」（PRD §6.2）；
-     资源包更新不触发（只认 PKG.version） */
+     资源包更新不触发（只认 PKG.version）。
+     webVersion 随包下发：preload 用它把已有登录记录续期为长期并做版本对齐 */
   const cfg0 = P.readConfig();
   const shellChanged = !!cfg0.shellVersion && cfg0.shellVersion !== PKG.version;
-  ipcMain.on('xc:boot', e => { e.returnValue = { clearLogin: shellChanged }; });
+  const webVersion = readWebVersion();
+  ipcMain.on('xc:boot', e => { e.returnValue = { clearLogin: shellChanged, webVersion }; });
   if (shellChanged) P.log('外壳版本 ' + cfg0.shellVersion + ' → ' + PKG.version + '，已清除记住密码');
+  P.log('网页版本：' + (webVersion || '未读取到 VERSION'));
+
+  /* data\cache 容量上限：启动时清理到 2GB 以内（最久未用先删），只记汇总日志 */
+  CacheCap.enforce(P.cacheDir(), P.log);
+  P.log('磁盘缓存上限：' + (app.commandLine.getSwitchValue('disk-cache-size') || '未设置') + ' 字节');
 
   /* 通道 B：先应用/回滚上次准备好的资源包，再起本地服务 */
   R.applyPendingRes();
+  /* 首装：res\web 缺失 → 加载页模式，后台下载资源包后自动进入 */
+  const hasWeb = fs.existsSync(path.join(P.webDir(), 'index.html'));
 
   const cfg = P.readConfig();
   const token = crypto.randomBytes(16).toString('hex');
@@ -154,10 +209,24 @@ async function boot() {
     }
   });
 
+  /* 加载失败（本地服务异常等）：不弹模态，注入离线提示条并后台探测恢复后重载（PRD §6.4） */
   win.webContents.on('did-fail-load', (e, code, desc, url) => {
     P.log(`did-fail-load ${code} ${desc} ${url}`);
     if (SMOKE) return finishSmoke(1, { error: `${code} ${desc}` });
-    dialog.showErrorBox('页面加载失败', `${desc}（${code}）\n${url}`);
+    offlineNow = true;
+    Offline.show(win.webContents).catch(() => {});
+    const retry = setInterval(() => {
+      if (!win || win.isDestroyed()) return clearInterval(retry);
+      win.webContents.executeJavaScript(
+        "fetch('/api/config',{cache:'no-store'}).then(r=>r.ok).catch(()=>false)", true
+      ).then(ok => {
+        if (!ok) return;
+        clearInterval(retry);
+        P.log('本地服务恢复，重新加载页面');
+        offlineNow = false;
+        win.reload();
+      }).catch(() => {});
+    }, 10000);
   });
 
   /* 关闭时等待在途写：有未完成的保存先等，20s 封顶后询问 */
@@ -196,15 +265,40 @@ async function boot() {
 
   win.once('ready-to-show', () => { if (!SMOKE && !UPDATE_SMOKE) win.show(); });
 
-  /* 页面加载完成：落外壳版本、确认资源包健康，再起两条更新通道的后台检查 */
-  win.webContents.once('did-finish-load', () => {
+  /* 页面每次加载完成：加载页阶段只推进首启下载；真实页面首次就绪时
+     落外壳版本、确认资源包健康、起在线监测与两条更新通道的后台检查 */
+  win.webContents.on('did-finish-load', () => {
+    if (bootstrapping) {
+      if (bootstrap) bootstrap.start();
+      return;
+    }
+    if (pageReadyRan) return;
+    pageReadyRan = true;
     P.writeConfig({ shellVersion: PKG.version });
     R.markResHealthy(win).catch(() => {});
+    startOnlineMonitor();
     const wantA = (!SMOKE && !UPDATE_SMOKE) || process.env.XC_FAKE_UPDATE === '1';
     const wantB = (!SMOKE && !UPDATE_SMOKE) || !!process.env.XC_RES_MANIFEST;
     if (wantA) { U.init(win); U.scheduleCheck(); }
     if (wantB) R.scheduleResCheck(PKG.version);
   });
+
+  if (!hasWeb) {
+    bootstrapping = true;
+    bootstrap = createBootstrap(win, {
+      onReady: () => {
+        if (fs.existsSync(path.join(P.webDir(), 'index.html'))) {
+          bootstrapping = false;
+          P.log('首启资源就绪，进入应用');
+          win.reload();
+        } else {
+          P.log('首启：资源仍未就绪，稍后自动重试');
+          setTimeout(() => { if (bootstrap) bootstrap.retry(); }, 5000);
+        }
+      }
+    });
+    ipcMain.on('xc:bootstrap-retry', () => { if (bootstrapping && bootstrap) bootstrap.retry(); });
+  }
 
   win.loadURL(server.url + '/');
 
@@ -353,4 +447,7 @@ function finishSmoke(code, payload) {
 }
 
 app.on('window-all-closed', () => app.quit());
-app.on('will-quit', () => { try { if (server) server.close(); } catch (e) { /* 忽略 */ } });
+app.on('will-quit', () => {
+  stopOnlineMonitor();
+  try { if (server) server.close(); } catch (e) { /* 忽略 */ }
+});
