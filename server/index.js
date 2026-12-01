@@ -170,11 +170,12 @@ async function startServer(opt) {
 
           /* 读类请求沿用上游缓存策略（CF 的海报/配置响应带 max-age），
              不强行 no-store——否则降级转发后每次切 tab 都重新下载图片。
-             写请求与缺省仍 no-store。 */
+             写请求、非 2xx/3xx 的错误响应与缺省仍 no-store，错误页绝不入缓存。 */
           const isRead = req.method === 'GET' || req.method === 'HEAD';
+          const okish = r.status >= 200 && r.status < 400;
           res.writeHead(r.status, {
             'content-type': r.headers.get('content-type') || 'application/json; charset=utf-8',
-            'cache-control': (isRead && r.headers.get('cache-control')) || 'no-store'
+            'cache-control': (isRead && okish && r.headers.get('cache-control')) || 'no-store'
           });
           res.end(r.body);
         } finally {
