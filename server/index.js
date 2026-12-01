@@ -168,9 +168,13 @@ async function startServer(opt) {
             timeoutMs
           });
 
+          /* 读类请求沿用上游缓存策略（CF 的海报/配置响应带 max-age），
+             不强行 no-store——否则降级转发后每次切 tab 都重新下载图片。
+             写请求与缺省仍 no-store。 */
+          const isRead = req.method === 'GET' || req.method === 'HEAD';
           res.writeHead(r.status, {
             'content-type': r.headers.get('content-type') || 'application/json; charset=utf-8',
-            'cache-control': 'no-store'
+            'cache-control': (isRead && r.headers.get('cache-control')) || 'no-store'
           });
           res.end(r.body);
         } finally {
