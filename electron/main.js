@@ -13,7 +13,7 @@ const P = require('./paths');
 const W = require('./window-state');
 const R = require('./res-updater');
 const U = require('./updater');
-const Offline = require('./offline');
+const { createOnlineStatus } = require('./online');
 const CacheCap = require('./cache-cap');
 const createBootstrap = require('./bootstrap');
 
@@ -29,41 +29,10 @@ app.commandLine.appendSwitch('disk-cache-size', String(1024 * 1024 * 1024));
 let win = null;
 let server = null;
 let forceClose = false;
-let onlineTimer = null;
-let offlineNow = false;
+let online = null;          // 在线状态监测（PRD 1.0.5：本地服务健康探针 + 分档提示条）
 let bootstrapping = false;   // 首启加载页阶段：真实页面还没就绪
 let bootstrap = null;
 let pageReadyRan = false;
-
-/* 离线在线探测：经本地服务打 /api/config（只读、走转发），失败视为离线。
-   状态翻转才动提示条并记日志；30 秒一探测，流量可忽略。 */
-function probeOnline() {
-  if (!win || win.isDestroyed() || bootstrapping) return;
-  win.webContents.executeJavaScript(
-    "fetch('/api/config',{cache:'no-store'}).then(r=>r.ok).catch(()=>false)", true
-  ).then(online => {
-    if (online === !offlineNow) return;             // 状态没翻，不动
-    offlineNow = !online;
-    if (offlineNow) {
-      P.log('检测到离线：显示提示条');
-      Offline.show(win.webContents).catch(() => {});
-    } else {
-      P.log('恢复在线：移除提示条');
-      Offline.hide(win.webContents).catch(() => {});
-    }
-  }).catch(() => {});
-}
-
-function startOnlineMonitor() {
-  stopOnlineMonitor();
-  const interval = Number(process.env.XC_PROBE_MS) > 0 ? Number(process.env.XC_PROBE_MS) : 30000;
-  onlineTimer = setInterval(probeOnline, interval);
-  probeOnline();
-}
-
-function stopOnlineMonitor() {
-  if (onlineTimer) { clearInterval(onlineTimer); onlineTimer = null; }
-}
 
 /* res\web\VERSION（如 v3.3.2）：随 xc:boot 下发给 preload 做版本对齐 */
 function readWebVersion() {
@@ -72,10 +41,13 @@ function readWebVersion() {
 
 app.setAppUserModelId(C.APP_ID);
 
-/* 热更后的本地服务优先从 res\local-server 加载；没有则用安装包内副本 */
+/* 热更后的本地服务优先从 res\local-server 加载；没有则用安装包内副本。
+   1.0.5 起本地服务带 /api/health：旧资源包的 local-server 没有 health.js，
+   先回退到安装包内副本；等后续资源包把 health.js 一起带上再恢复热更优先。 */
 function resolveServerEntry() {
-  const hot = path.join(P.localServerDir(), 'index.js');
-  if (fs.existsSync(hot)) return hot;
+  const hotDir = P.localServerDir();
+  const hot = path.join(hotDir, 'index.js');
+  if (fs.existsSync(hot) && fs.existsSync(path.join(hotDir, 'health.js'))) return hot;
   return path.join(__dirname, '..', 'server', 'index.js');
 }
 
@@ -134,6 +106,15 @@ async function boot() {
   const token = crypto.randomBytes(16).toString('hex');
   const { startServer } = require(resolveServerEntry());
 
+  /* 故障注入（PRD 1.0.5 §7）：仅开发/测试构建（未打包）读取；正式版恒关闭 */
+  const probeForce = !app.isPackaged ? String(process.env.XC_PROBE_FORCE || '') : '';
+  if (/^(cf-fail|feishu-fail|all-fail)$/.test(probeForce)) {
+    P.log('在线状态故障注入：XC_PROBE_FORCE=' + probeForce + '（仅测试构建）');
+  }
+  /* 飞书探针地址覆盖（仅测试用，如本地翻转代理）；未打包不读，正式版恒为空 */
+  const probeFeishuBase = !app.isPackaged ? String(process.env.XC_FEISHU_BASE || '') : '';
+  if (probeFeishuBase) P.log('在线探针测试：飞书探针地址已覆盖（仅测试构建）');
+
   server = await startServer({
     webDir: P.webDir(),
     port: Number(cfg.port) || C.DEFAULT_PORT,
@@ -151,7 +132,9 @@ async function boot() {
       const c = P.readConfig();
       P.writeConfig({ feishu: Object.assign({}, c.feishu || {}, { cachedAppToken: t }) });
     },
-    functionsDir: path.join(P.localServerDir(), 'functions')
+    functionsDir: path.join(P.localServerDir(), 'functions'),
+    probeForce: /^(cf-fail|feishu-fail|all-fail)$/.test(probeForce) ? probeForce : '',
+    feishuBase: probeFeishuBase
   });
 
   if (cfg.port !== server.port) P.writeConfig({ port: server.port });
@@ -196,6 +179,22 @@ async function boot() {
 
   W.attach(win, patch => { P.writeConfig({ window: patch }); });
 
+  /* 在线状态监测（PRD 1.0.5）：外壳主进程探本地服务 /api/health，
+     按四档显示提示条；首启加载页期间不显示，A 通道更新弹窗优先不叠加 */
+  online = createOnlineStatus({
+    log: P.log,
+    local: () => (server && server.port ? { port: server.port, token } : null),
+    win: () => win,
+    bootstrapping: () => bootstrapping,
+    promptVisible: () => U.isPromptVisible(),
+    reload: () => { if (win && !win.isDestroyed()) win.reload(); }
+  });
+  U.onPromptChange(() => (online ? online.refreshBanner() : null));
+  ipcMain.on('xc:online-retry', e => {
+    if (!win || win.isDestroyed() || e.sender !== win.webContents) return;
+    if (online) online.retry();
+  });
+
   /* F5 刷新 / DevTools（正式版也保留，验收与排错用） */
   win.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
@@ -209,24 +208,14 @@ async function boot() {
     }
   });
 
-  /* 加载失败（本地服务异常等）：不弹模态，注入离线提示条并后台探测恢复后重载（PRD §6.4） */
-  win.webContents.on('did-fail-load', (e, code, desc, url) => {
+  /* 加载失败（本地服务异常等）：不弹模态，按全断档注入红条 + 重试，
+     后台复核本地服务恢复后自动重载（PRD 1.0.5 §6） */
+  win.webContents.on('did-fail-load', (e, code, desc, url, isMainFrame) => {
+    if (isMainFrame === false) return;
     P.log(`did-fail-load ${code} ${desc} ${url}`);
     if (SMOKE) return finishSmoke(1, { error: `${code} ${desc}` });
-    offlineNow = true;
-    Offline.show(win.webContents).catch(() => {});
-    const retry = setInterval(() => {
-      if (!win || win.isDestroyed()) return clearInterval(retry);
-      win.webContents.executeJavaScript(
-        "fetch('/api/config',{cache:'no-store'}).then(r=>r.ok).catch(()=>false)", true
-      ).then(ok => {
-        if (!ok) return;
-        clearInterval(retry);
-        P.log('本地服务恢复，重新加载页面');
-        offlineNow = false;
-        win.reload();
-      }).catch(() => {});
-    }, 10000);
+    if (bootstrapping) return;             // 首启加载页期间不显示提示条
+    if (online) online.markLoadFailed();
   });
 
   /* 关闭时等待在途写：有未完成的保存先等，20s 封顶后询问 */
@@ -266,17 +255,22 @@ async function boot() {
   win.once('ready-to-show', () => { if (!SMOKE && !UPDATE_SMOKE) win.show(); });
 
   /* 页面每次加载完成：加载页阶段只推进首启下载；真实页面首次就绪时
-     落外壳版本、确认资源包健康、起在线监测与两条更新通道的后台检查 */
+     落外壳版本、确认资源包健康、起在线监测与两条更新通道的后台检查；
+     之后每次重载（F5 / 自动刷新）把当前档位提示条补注入 */
   win.webContents.on('did-finish-load', () => {
     if (bootstrapping) {
       if (bootstrap) bootstrap.start();
       return;
     }
-    if (pageReadyRan) return;
+    U.notePageLoad();                        // 新页面里更新弹窗 DOM 已不存在
+    if (pageReadyRan) {
+      if (online) online.resyncBanner();
+      return;
+    }
     pageReadyRan = true;
     P.writeConfig({ shellVersion: PKG.version });
     R.markResHealthy(win).catch(() => {});
-    startOnlineMonitor();
+    online.start();
     const wantA = (!SMOKE && !UPDATE_SMOKE) || process.env.XC_FAKE_UPDATE === '1';
     const wantB = (!SMOKE && !UPDATE_SMOKE) || !!process.env.XC_RES_MANIFEST;
     if (wantA) { U.init(win); U.scheduleCheck(); }
@@ -448,6 +442,6 @@ function finishSmoke(code, payload) {
 
 app.on('window-all-closed', () => app.quit());
 app.on('will-quit', () => {
-  stopOnlineMonitor();
+  if (online) online.stop();
   try { if (server) server.close(); } catch (e) { /* 忽略 */ }
 });

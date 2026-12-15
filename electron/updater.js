@@ -22,6 +22,21 @@ let busy = false;
 let wiredAuto = false;
 let ipcWired = false;
 let fakeState = 'idle';
+let promptVisible = false;
+const promptListeners = new Set();
+
+/* 更新弹窗可见性：在线提示条据此避让（弹窗优先，不叠加显示）。
+   返回 Promise：等提示条隐藏/恢复完成后再继续，保证弹窗与提示条不会同时在 DOM 里 */
+function setPromptVisible(v) {
+  v = !!v;
+  if (promptVisible === v) return Promise.resolve();
+  promptVisible = v;
+  const pending = [];
+  for (const fn of promptListeners) {
+    try { pending.push(Promise.resolve(fn(v))); } catch (e) { /* 忽略监听器异常 */ }
+  }
+  return Promise.all(pending).catch(() => {});
+}
 
 /* 注入的弹窗外壳：不依赖网页样式，全部内联；样式用 CSSOM 赋值，天然不受 CSP 限制 */
 const UI_JS = String.raw`(function () {
@@ -161,10 +176,11 @@ function inject() {
 }
 
 function call(fn) {
-  if (!alive()) return;
+  if (!alive()) return Promise.resolve();
   const args = Array.prototype.slice.call(arguments, 1)
     .map(a => JSON.stringify(a === undefined ? null : a)).join(',');
-  win.webContents.executeJavaScript('window.__xcUpdate && window.__xcUpdate.' + fn + '(' + args + ')').catch(() => {});
+  return win.webContents.executeJavaScript('window.__xcUpdate && window.__xcUpdate.' + fn + '(' + args + ')')
+    .catch(() => {});
 }
 
 async function notesFor(version) {
@@ -189,16 +205,18 @@ async function showPrompt(version) {
     return;
   }
   const notes = await notesFor(version);
+  await setPromptVisible(true);      // 先让提示条隐藏，再注入弹窗（不叠加）
   await inject();
-  call('show', { title: '发现新版本', version, subtitle: '应用外壳', notes });
+  await call('show', { title: '发现新版本', version, subtitle: '应用外壳', notes });
   P.log('外壳更新可用：' + version + '（改版要点 ' + notes.length + ' 条）');
 }
 
-function onChoice(action) {
+async function onChoice(action) {
   if (!action) return;
   if (action === 'skip' || action === 'later') {
     skipped = true;
-    call('close');
+    await call('close');
+    await setPromptVisible(false);
     P.log('用户跳过外壳更新（仅本次启动）');
     return;
   }
@@ -299,8 +317,26 @@ function scheduleCheck() {
 }
 
 /** 冒烟/联调用：直接按真实版式弹一次（不依赖更新器） */
-function simulatePrompt(info) {
-  inject().then(() => call('show', Object.assign({ title: '发现新版本', subtitle: '应用外壳', notes: [] }, info || {})));
+async function simulatePrompt(info) {
+  await setPromptVisible(true);
+  await inject();
+  await call('show', Object.assign({ title: '发现新版本', subtitle: '应用外壳', notes: [] }, info || {}));
 }
 
-module.exports = { init, scheduleCheck, simulatePrompt, getFakeState: () => fakeState };
+/** 页面（重新）加载完成：弹窗 DOM 已被清掉，重置可见性 */
+function notePageLoad() {
+  setPromptVisible(false);
+}
+
+function onPromptChange(fn) {
+  if (typeof fn === 'function') promptListeners.add(fn);
+}
+
+function isPromptVisible() {
+  return promptVisible;
+}
+
+module.exports = {
+  init, scheduleCheck, simulatePrompt, getFakeState: () => fakeState,
+  isPromptVisible, onPromptChange, notePageLoad
+};

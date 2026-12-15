@@ -38,6 +38,8 @@ try {
     /** 更新弹窗按钮：update / skip / retry / later */
     chooseUpdate(action) { ipcRenderer.send('xc:update-choice', String(action || '')); },
     /** 首启加载页：重试下载界面资源 */
-    bootstrapRetry() { ipcRenderer.send('xc:bootstrap-retry'); }
+    bootstrapRetry() { ipcRenderer.send('xc:bootstrap-retry'); },
+    /** 在线状态提示条：右侧「重试」按钮立即复核 */
+    retryOnline() { ipcRenderer.send('xc:online-retry'); }
   });
 } catch (e) { /* 重复注册等异常忽略 */ }

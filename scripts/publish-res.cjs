@@ -32,7 +32,7 @@ const minShell = arg('--min-shell', pkg.version);
 const keep = Math.max(2, parseInt(arg('--keep', '3'), 10) || 3);
 
 const WEB_INCLUDE = ['index.html', 'css', 'js', 'assets', 'VERSION'];   // VERSION 供外壳读已安装资源包版本
-const SERVER_INCLUDE = ['index.js', 'forward.js', 'local-api.js', 'cf-globals.js', 'adapters'];
+const SERVER_INCLUDE = ['index.js', 'forward.js', 'local-api.js', 'cf-globals.js', 'health.js', 'adapters'];
 const FN_INCLUDE = ['collection', 'cover', 'tagicon'];   // 直连飞书，网页端 functions/api 原文件
 
 function copyInto(src, dst) {

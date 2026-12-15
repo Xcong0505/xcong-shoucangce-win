@@ -14,6 +14,7 @@ const path = require('path');
 const { URL } = require('url');
 const { forward } = require('./forward');
 const { createLocalApi } = require('./local-api');
+const { createHealthProbe } = require('./health');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -94,6 +95,8 @@ function readBody(req) {
  * @param {function} [opt.feishu]        () => { appId, appSecret, appToken }；给了才启用直连
  * @param {function} [opt.saveAppToken]  直连时把 CF 的 app_token 缓存回 config.json
  * @param {string} [opt.functionsDir]    资源包里的 functions/*.mjs
+ * @param {string} [opt.probeForce]      故障注入（仅测试构建）：cf-fail|feishu-fail|all-fail
+ * @param {string} [opt.feishuBase]      飞书探针地址覆盖（仅测试构建；正式版恒为空）
  */
 async function startServer(opt) {
   const { webDir, cfBase, token, log = () => {} } = opt;
@@ -108,6 +111,16 @@ async function startServer(opt) {
         log
       })
     : null;
+
+  /* 在线健康探针：只读、服务端缓存 10 秒（PRD 1.0.5 §4） */
+  const health = createHealthProbe({
+    cfBase,
+    feishu: opt.feishu,
+    functionsDir: opt.functionsDir || path.join(__dirname, 'functions'),
+    feishuBase: opt.feishuBase || '',
+    log,
+    force: opt.probeForce || ''
+  });
 
   let inflight = 0;
   let actualPort = 0;
@@ -145,6 +158,15 @@ async function startServer(opt) {
           if (!referer.startsWith(self + '/')) return fail(403, 'forbidden: bad referer');
         } else {
           return fail(403, 'forbidden: missing origin/referer');
+        }
+
+        /* 在线健康检查（PRD 1.0.5）：只读；?fresh=1 绕过缓存立即探 */
+        if (pathname === '/api/health') {
+          if (req.method !== 'GET') return fail(405, 'method not allowed');
+          const h = await health.check({ fresh: u.searchParams.get('fresh') === '1' });
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(JSON.stringify(h));
+          return;
         }
 
         const isWrite = req.method === 'POST' && (pathname === '/api/collection' || pathname === '/api/config');
