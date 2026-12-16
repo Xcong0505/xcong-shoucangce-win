@@ -17,6 +17,7 @@ const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const { installCaches } = require('./cf-globals');
+const { DEFAULT_APP_TOKEN } = require('./health');
 
 installCaches();
 
@@ -63,7 +64,8 @@ function createLocalApi(opt) {
   const at = { value: '', exp: 0 };
   async function appToken() {
     if (at.exp > Date.now()) return at.value;
-    let token = cfg().appToken || '';
+    /* 本地缓存 → 内置正式 base 默认值 → 再跟随 CF 刷新（CF 可用时仍以 CF 为准） */
+    let token = String(cfg().appToken || '').trim() || DEFAULT_APP_TOKEN;
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), CF_CONFIG_TIMEOUT);

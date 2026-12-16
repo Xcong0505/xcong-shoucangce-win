@@ -388,6 +388,12 @@ async function runSmoke() {
 /* ---------- 更新弹窗冒烟（模拟模式）：验证注入弹窗、跳过、下载进度与安装态 ---------- */
 async function runUpdateSmoke() {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  let smokeNotes = [];
+  try {
+    const allNotes = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'build', 'shell-notes.json'), 'utf8'));
+    smokeNotes = Array.isArray(allNotes[PKG.version]) ? allNotes[PKG.version] : [];
+  } catch (e) { /* 缺文案时仍跑版式冒烟 */ }
+  const smokeInfo = { version: PKG.version, notes: smokeNotes };
   try {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('load timeout')), 30000);
@@ -397,16 +403,27 @@ async function runUpdateSmoke() {
     U.init(win);
     await sleep(400);
 
-    U.simulatePrompt({ version: '1.0.1', notes: ['外壳：新增双通道更新', '外壳：更新后可跳过'] });
+    U.simulatePrompt(smokeInfo);
     await sleep(500);
     const first = await win.webContents.executeJavaScript(`(() => {
       const m = document.querySelector('.xc-upd-mask');
+      const card = m ? m.querySelector('div') : null;
+      const notes = m ? [...m.querySelectorAll('div')]
+        .filter(d => d.children.length === 0 && d.textContent.indexOf('· ') === 0)
+        .map(d => d.textContent.slice(2)) : [];
       return {
         visible: !!(m && m.isConnected),
         hasPrimary: !!document.querySelector('.xc-upd-primary'),
-        text: m ? m.innerText.slice(0, 300) : ''
+        title: card && card.children[0] ? card.children[0].textContent : '',
+        version: card && card.children[1] ? card.children[1].textContent : '',
+        notes,
+        text: m ? m.innerText.slice(0, 600) : ''
       };
     })()`);
+    const shotDir = path.join(app.getAppPath(), 'out', PKG.version);
+    fs.mkdirSync(shotDir, { recursive: true });
+    const promptShot = path.join(shotDir, 'update-prompt-v' + PKG.version + '.png');
+    fs.writeFileSync(promptShot, (await win.webContents.capturePage()).toPNG());
 
     // 跳过：弹窗应立即消失
     await win.webContents.executeJavaScript("document.querySelector('.xc-upd-mask button').click(); true");
@@ -414,7 +431,7 @@ async function runUpdateSmoke() {
     const afterSkip = await win.webContents.executeJavaScript("(() => !!document.querySelector('.xc-upd-mask'))()");
 
     // 再弹一次 → 更新：走模拟下载进度，最终停在「正在安装」
-    U.simulatePrompt({ version: '1.0.1', notes: ['外壳：新增双通道更新'] });
+    U.simulatePrompt(smokeInfo);
     await sleep(400);
     await win.webContents.executeJavaScript("document.querySelector('.xc-upd-primary').click(); true");
     await sleep(1700);
@@ -424,11 +441,18 @@ async function runUpdateSmoke() {
     })()`);
 
     const ok = first.visible && first.hasPrimary
-      && first.text.indexOf('1.0.1') >= 0 && first.text.indexOf('双通道') >= 0
+      && first.title === '发现新版本'
+      && first.version.indexOf('v' + PKG.version) === 0
+      && smokeNotes.length === 3
+      && first.notes.length === smokeNotes.length
+      && smokeNotes.every((n, i) => first.notes[i] === n)
       && afterSkip === false
       && afterUpdate.visible && afterUpdate.text.indexOf('正在安装') >= 0
       && U.getFakeState() === 'installing';
-    finishSmoke(ok ? 0 : 1, { mode: 'update-sim', first, afterSkip, afterUpdate, fakeState: U.getFakeState() });
+    finishSmoke(ok ? 0 : 1, {
+      mode: 'update-sim', version: PKG.version, notes: smokeNotes,
+      first, promptScreenshot: promptShot, afterSkip, afterUpdate, fakeState: U.getFakeState()
+    });
   } catch (e) {
     finishSmoke(1, { mode: 'update-sim', error: String(e && e.stack || e) });
   }

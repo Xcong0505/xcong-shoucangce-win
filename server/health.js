@@ -1,19 +1,24 @@
 /* ============================================================
-   在线健康探针（PRD 1.0.5 修订 1 §4）：本地服务只读接口 GET /api/health
-   - 并行探两条线路，各自 5 秒超时：
-       CF：GET <cfBase>/api/config（no-store）只看 HTTP 200
+   在线健康探针（PRD 1.0.5 修订 2 §4）：本地服务只读接口 GET /api/health
+   - 并行探两条线路，各自超时（CF 8 秒、飞书 5 秒）：
+       CF：GET <cfBase>/VERSION（no-store）静态边缘资源，200 且 body 以 v 开头即通
+           （不探 /api/config：函数接口差线路冷启动 5–7 秒，会误报，修订 2）
        飞书：tenant_access_token（60 秒缓存）+ tables?page_size=1 只看 code=0
+           app_token 取值链：cachedAppToken → 内置正式 base 默认值
+           → 仍无才向 CF 读一次 → 仍无归 'na'（reason=no-app-token，设计内 CF 模式）
    - 返回结构：{ cf: bool, feishu: true|false|'na', reason, at, cacheAge }
        feishu:'na' = 设计内 CF 模式（不显示提示条），reason 说明原因：
          no-cred          本地未填飞书凭据
          no-functions     资源包无函数文件（飞书直连本就不启用）
          token-<code>     凭据类探针报错（取 token 返回飞书业务错误码）
+         no-app-token     取不到表格令牌（设计内 CF 模式，不归失败档）
        feishu:false（降级·飞书断）reason 为失败原因/码：
-         timeout / net / http-<status> / no-app-token / tables-<code>
+         timeout / net / http-<status> / tables-<code>
        feishu:true 时 reason 为空串
    - 结果缓存 10 秒：30 秒轮询与重试连点都由缓存吸收，避免飞书频控
    - fresh=1：绕过缓存立即探；但 4 秒内已有强制探测时复用结果（吸连点），
      外壳「状态变化后 5 秒追加复核」也走 fresh=1（5 秒 > 4 秒，可正常新探）
+   - 启动时记一行探针目标：健康探针：目标 cf=/VERSION feishu=tables?page_size=1
    - 测试注入：force（仅外壳测试构建传入）
        cf-fail | feishu-fail | all-fail
    - 凭据只从 opt.feishu() 读，日志只记 reason 与 code，绝不打印凭证或 token
@@ -24,7 +29,12 @@ const fs = require('fs');
 const path = require('path');
 
 const FEISHU_BASE = 'https://open.feishu.cn';
-const TIMEOUT_MS = 5000;
+/* 内置正式 base 默认值（非敏感）：来源为线上 GET https://xcong-shoucangce.pages.dev/api/config
+   公开下发的 appToken（2026-12-16 取值），取当前正式 base 的无前缀形态。
+   用于探针与直连在 cachedAppToken 尚未落盘时兜底，避免 CF 一断就误判飞书不可用。 */
+const DEFAULT_APP_TOKEN = 'IJf2bP75taE3Ras2bifcJRmCnZe';
+const CF_TIMEOUT_MS = 8000;
+const FEISHU_TIMEOUT_MS = 5000;
 const CACHE_TTL_MS = 10000;
 const TOKEN_TTL_MS = 60 * 1000;   // tenant_access_token 缓存 60 秒
 const FRESH_GAP_MS = 4000;        // 强制探测最小间隔（略小于外壳 5 秒复核）
@@ -41,6 +51,7 @@ function aborted(e) {
  * @param {string} [opt.feishuBase]   飞书地址覆盖（仅测试构建）
  * @param {function} [opt.log]
  * @param {string} [opt.force]    cf-fail | feishu-fail | all-fail（仅测试构建）
+ * @param {string} [opt.defaultAppToken] 覆盖内置默认 app_token（仅单测用）
  */
 function createHealthProbe(opt) {
   const log = opt.log || (() => {});
@@ -51,6 +62,9 @@ function createHealthProbe(opt) {
   const force = String(opt.force || '');
   const forceCf = force === 'cf-fail' || force === 'all-fail';
   const forceFeishu = force === 'feishu-fail' || force === 'all-fail';
+  const defaultAppToken = opt.defaultAppToken != null ? String(opt.defaultAppToken) : DEFAULT_APP_TOKEN;
+
+  log('健康探针：目标 cf=/VERSION feishu=tables?page_size=1');
 
   const tokenCache = { value: '', exp: 0 };
   let cache = null;      // { cf, feishu, reason, at(ms), forced }
@@ -62,9 +76,9 @@ function createHealthProbe(opt) {
     try { return fs.existsSync(path.join(functionsDir, 'collection.mjs')); } catch (e) { return false; }
   }
 
-  async function timeoutFetch(url, init) {
+  async function timeoutFetch(url, init, ms) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+    const timer = setTimeout(() => ctrl.abort(), ms || FEISHU_TIMEOUT_MS);
     try {
       return await fetch(url, Object.assign({}, init, { signal: ctrl.signal }));
     } finally {
@@ -72,17 +86,19 @@ function createHealthProbe(opt) {
     }
   }
 
-  /* CF：正式环境 /api/config，no-store，只看 200 */
+  /* CF：静态边缘资源 /VERSION，no-store，8 秒超时；200 且 body 以 v 开头即通（PRD 修订 2） */
   async function probeCf() {
     if (forceCf) return { ok: false, note: '注入' };
     try {
-      const r = await timeoutFetch(cfBase + '/api/config?_=' + Date.now(), {
+      const r = await timeoutFetch(cfBase + '/VERSION?_=' + Date.now(), {
         method: 'GET',
         cache: 'no-store',
-        headers: { accept: 'application/json', 'cache-control': 'no-cache' }
-      });
-      try { await r.arrayBuffer(); } catch (e) { /* 释放响应体 */ }
+        headers: { accept: '*/*', 'cache-control': 'no-cache' }
+      }, CF_TIMEOUT_MS);
+      let body = '';
+      try { body = await r.text(); } catch (e) { /* 读取失败按无效响应处理 */ }
       if (r.status !== 200) return { ok: false, note: 'http-' + r.status };
+      if (!body.trim().startsWith('v')) return { ok: false, note: 'bad-body' };
       return { ok: true };
     } catch (e) {
       return { ok: false, note: aborted(e) ? 'timeout' : 'net' };
@@ -99,7 +115,7 @@ function createHealthProbe(opt) {
         method: 'POST',
         headers: { 'content-type': 'application/json; charset=utf-8' },
         body: JSON.stringify({ app_id: c.appId, app_secret: c.appSecret })
-      });
+      }, FEISHU_TIMEOUT_MS);
       let j = null;
       try { j = await r.json(); } catch (e) { /* 非 JSON 响应 */ }
       if (!j || !j.tenant_access_token) {
@@ -127,26 +143,27 @@ function createHealthProbe(opt) {
       if (tk.cred) return { na: true, reason: 'token-' + tk.code };
       return { ok: false, code: tk.code };
     }
-    let appToken = String(cfg().appToken || '').trim();
+    /* app_token 取值链（PRD 修订 2）：本地缓存 → 内置正式 base 默认值 → 向 CF 读一次 → na */
+    let appToken = String(cfg().appToken || '').trim() || defaultAppToken.trim();
     if (!appToken) {
-      /* 配置链接还没缓存时跟随 CF 读一次（只读） */
       try {
         const r = await timeoutFetch(cfBase + '/api/config?_=' + Date.now(), {
           method: 'GET',
           cache: 'no-store',
           headers: { accept: 'application/json', 'cache-control': 'no-cache' }
-        });
+        }, FEISHU_TIMEOUT_MS);
         if (r.status === 200) {
           const j = await r.json().catch(() => null);
           if (j && j.appToken) appToken = String(j.appToken);
         }
-      } catch (e) { /* 下面按 no-app-token 归失败 */ }
+      } catch (e) { /* 最终仍无按 no-app-token 归设计内 CF 模式 */ }
     }
-    if (!appToken) return { ok: false, code: 'no-app-token' };
+    if (!appToken) return { na: true, reason: 'no-app-token' };
     try {
       const r = await timeoutFetch(
         feishuBase + '/open-apis/bitable/v1/apps/' + encodeURIComponent(appToken) + '/tables?page_size=1',
-        { method: 'GET', headers: { authorization: 'Bearer ' + tk.token, accept: 'application/json' } }
+        { method: 'GET', headers: { authorization: 'Bearer ' + tk.token, accept: 'application/json' } },
+        FEISHU_TIMEOUT_MS
       );
       let j = null;
       try { j = await r.json(); } catch (e) { /* 非 JSON 响应 */ }
@@ -217,4 +234,4 @@ function createHealthProbe(opt) {
   return { check };
 }
 
-module.exports = { createHealthProbe };
+module.exports = { createHealthProbe, DEFAULT_APP_TOKEN };
