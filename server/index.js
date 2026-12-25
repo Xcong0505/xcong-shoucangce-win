@@ -13,7 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
 const { forward } = require('./forward');
-const { createLocalApi } = require('./local-api');
+const { createLocalApi, testCredentials } = require('./local-api');
 const { createHealthProbe } = require('./health');
 
 const MIME = {
@@ -96,6 +96,8 @@ function readBody(req) {
  * @param {function} [opt.saveAppToken]  直连时把 CF 的 app_token 缓存回 config.json
  * @param {string} [opt.functionsDir]    资源包里的 functions/*.mjs
  * @param {string} [opt.probeForce]      故障注入（仅测试构建）：cf-fail|feishu-fail|all-fail
+ * @param {number} [opt.cfDelayMs]       CF 支路延时注入（仅测试构建：慢线路模拟）
+ * @param {boolean} [opt.cfFailFirst]    首次 CF 探测失败注入（仅测试构建）
  * @param {string} [opt.feishuBase]      飞书探针地址覆盖（仅测试构建；正式版恒为空）
  */
 async function startServer(opt) {
@@ -119,7 +121,9 @@ async function startServer(opt) {
     functionsDir: opt.functionsDir || path.join(__dirname, 'functions'),
     feishuBase: opt.feishuBase || '',
     log,
-    force: opt.probeForce || ''
+    force: opt.probeForce || '',
+    cfDelayMs: opt.cfDelayMs || 0,
+    cfFailFirst: !!opt.cfFailFirst
   });
 
   let inflight = 0;
@@ -160,12 +164,39 @@ async function startServer(opt) {
           return fail(403, 'forbidden: missing origin/referer');
         }
 
-        /* 在线健康检查（PRD 1.0.5）：只读；?fresh=1 绕过缓存立即探 */
+        /* 在线健康检查（PRD 1.0.5 / 1.0.7 §6）：只读；?fresh=1 绕过 10 秒缓存（受 4 秒吸连点约束），
+           ?force=1 强 bypass——同时绕过缓存与强制间隔（PRD 1.0.7 修订2①：仅对回环地址的内部标记生效，
+           用于 R3 的 3 秒确认重探与配置飞书保存/清除后的强制重探）。
+           本服务只监听 127.0.0.1，再显式校验回环来源双保险。 */
         if (pathname === '/api/health') {
           if (req.method !== 'GET') return fail(405, 'method not allowed');
-          const h = await health.check({ fresh: u.searchParams.get('fresh') === '1' });
+          const ra = req.socket.remoteAddress || '';
+          const loopback = ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1';
+          const h = await health.check({
+            fresh: u.searchParams.get('fresh') === '1',
+            force: loopback && u.searchParams.get('force') === '1'
+          });
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
           res.end(JSON.stringify(h));
+          return;
+        }
+
+        /* 测试飞书直连凭据（PRD 1.0.7 §4.3）：只测不写；凭据只在本请求内使用，不落日志 */
+        if (pathname === '/api/feishu-test') {
+          if (req.method !== 'POST') return fail(405, 'method not allowed');
+          const raw = await readBody(req);
+          let payload = null;
+          try { payload = JSON.parse(raw.toString('utf8') || '{}'); } catch (e) { payload = null; }
+          const saved = opt.feishu ? opt.feishu() : {};
+          const result = await testCredentials({
+            appId: payload && payload.appId,
+            appSecret: payload && payload.appSecret,
+            appToken: saved.appToken || '',
+            feishuBase: opt.feishuBase || '',
+            timeoutMs: 10000
+          });
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({ ok: !!result.ok, reason: result.reason || '' }));
           return;
         }
 
@@ -275,6 +306,8 @@ async function startServer(opt) {
     port: actualPort,
     url: self,
     inflightCount: () => inflight,
+    /** 作废健康探针的飞书 token 缓存（PRD 1.0.7 §4.4/§4.5） */
+    invalidateHealth: () => health.invalidate(),
     /** 等所有在途写结束，超时返回 false */
     async waitForIdle(maxMs) {
       const t0 = Date.now();

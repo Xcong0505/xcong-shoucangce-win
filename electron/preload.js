@@ -40,6 +40,33 @@ try {
     /** 首启加载页：重试下载界面资源 */
     bootstrapRetry() { ipcRenderer.send('xc:bootstrap-retry'); },
     /** 在线状态提示条：右侧「重试」按钮立即复核 */
-    retryOnline() { ipcRenderer.send('xc:online-retry'); }
+    retryOnline() { ipcRenderer.send('xc:online-retry'); },
+
+    /* ---- PRD 1.0.7 外壳菜单 / 弹窗 ---- */
+    /** 关于：三版本信息 */
+    aboutInfo() { return ipcRenderer.invoke('xc:about-info'); },
+    /** 关于：后台检查更新（不下载），返回 {state, version} */
+    aboutCheck() { return ipcRenderer.invoke('xc:about-check'); },
+    /** 关于：状态行点击后再次唤起更新弹窗 */
+    aboutReshow() { return ipcRenderer.invoke('xc:about-reshow'); },
+    /** 配置飞书：读取已保存状态（只回 configured + appId，不回 secret） */
+    feishuInfo() { return ipcRenderer.invoke('xc:feishu-info'); },
+    /** 配置飞书：测试连接（不写配置） */
+    feishuTest(payload) { return ipcRenderer.invoke('xc:feishu-test', payload || {}); },
+    /** 配置飞书：保存（先测后存由前端把关） */
+    feishuSave(payload) { return ipcRenderer.invoke('xc:feishu-save', payload || {}); },
+    /** 配置飞书：清除配置 */
+    feishuClear() { return ipcRenderer.invoke('xc:feishu-clear'); },
+    /** 大图加载：打开即自动开始，返回 5 行快照 */
+    bigimagesStart() { return ipcRenderer.invoke('xc:bigimages-start'); },
+    /** 大图加载：行操作 pause / continue */
+    bigimagesRow(payload) { return ipcRenderer.invoke('xc:bigimages-row', payload || {}); },
+    /** 外壳 → 页面事件订阅（大图加载进度等） */
+    onShellEvent(cb) {
+      if (typeof cb !== 'function') return;
+      ipcRenderer.on('xc:shell-event', (e, data) => { try { cb(data); } catch (err) { /* 忽略 */ } });
+    },
+    /** 系统浏览器打开外链（仅 https） */
+    openExternal(url) { return ipcRenderer.invoke('xc:open-external', String(url || '')); }
   });
 } catch (e) { /* 重复注册等异常忽略 */ }

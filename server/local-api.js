@@ -194,4 +194,75 @@ function createLocalApi(opt) {
   return { handle, appToken };
 }
 
-module.exports = { createLocalApi, ROUTES };
+/**
+ * 测试飞书直连凭据（PRD 1.0.7 §4.3）：只测不写。
+ * 先取 tenant_access_token，再用它读一次表清单 page_size=1。
+ * 失败只返回人类可读归纳，绝不输出原始响应体 / token / secret。
+ * @param {object} opt
+ * @param {string} opt.appId
+ * @param {string} opt.appSecret
+ * @param {string} [opt.appToken]   缺省用内置正式 base 默认值
+ * @param {string} [opt.feishuBase] 测试覆盖（仅未打包构建）
+ * @param {number} [opt.timeoutMs]  默认 10 秒（PRD §4.3）
+ * @returns {Promise<{ok:boolean, reason:string}>}
+ */
+async function testCredentials(opt) {
+  const appId = String(opt.appId || '').trim();
+  const appSecret = String(opt.appSecret || '').trim();
+  const appToken = String(opt.appToken || '').trim() || DEFAULT_APP_TOKEN;
+  const feishuBase = String(opt.feishuBase || '').replace(/\/+$/, '') || 'https://open.feishu.cn';
+  const timeoutMs = Number(opt.timeoutMs) > 0 ? Number(opt.timeoutMs) : 10000;
+
+  if (!appId || !appSecret) return { ok: false, reason: 'App ID 或 App Secret 为空' };
+
+  async function timedFetch(url, init) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      return await fetch(url, Object.assign({}, init, { signal: ctrl.signal }));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const isNet = e => !!(e && (e.name === 'AbortError' || e.code === 'ABORT_ERR'
+    || /network|fetch|ECONN|ENOTFOUND|EAI_AGAIN|socket/i.test(String(e && e.message || e))));
+
+  /* 1) tenant_access_token */
+  let token = '';
+  try {
+    const r = await timedFetch(feishuBase + '/open-apis/auth/v3/tenant_access_token/internal', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ app_id: appId, app_secret: appSecret })
+    });
+    let j = null;
+    try { j = await r.json(); } catch (e) { /* 非 JSON 响应 */ }
+    if (!j || !j.tenant_access_token) {
+      // 凭据类业务错误 / 401 → 凭据无效或已过期；其余 → 飞书服务异常
+      const cred = !!(j && j.code) || r.status === 400 || r.status === 401 || r.status === 403;
+      return { ok: false, reason: cred ? '凭据无效或已过期' : '飞书服务异常' };
+    }
+    token = j.tenant_access_token;
+  } catch (e) {
+    return { ok: false, reason: isNet(e) ? '网络不可用或超时' : '飞书服务异常' };
+  }
+
+  /* 2) 表清单 page_size=1：只认 code=0 */
+  try {
+    const r = await timedFetch(
+      feishuBase + '/open-apis/bitable/v1/apps/' + encodeURIComponent(appToken) + '/tables?page_size=1',
+      { method: 'GET', headers: { authorization: 'Bearer ' + token, accept: 'application/json' } }
+    );
+    let j = null;
+    try { j = await r.json(); } catch (e) { /* 非 JSON 响应 */ }
+    if (j && j.code === 0) return { ok: true, reason: '' };
+    const msg = String((j && j.msg) || '');
+    const perm = /权限|permission|forbidden|unauthorized|not authorized/i.test(msg)
+      || r.status === 403;
+    return { ok: false, reason: perm ? '应用未开通多维表格权限' : '飞书服务异常' };
+  } catch (e) {
+    return { ok: false, reason: isNet(e) ? '网络不可用或超时' : '飞书服务异常' };
+  }
+}
+
+module.exports = { createLocalApi, testCredentials, ROUTES };

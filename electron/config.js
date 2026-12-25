@@ -28,12 +28,26 @@ module.exports = {
   RES_MANIFEST_URL: 'https://github.com/' + REPO + '/releases/download/res/res.json',
   RES_ASSET_BASE: 'https://github.com/' + REPO + '/releases/download/res/',
 
-  // 窗口
+  // 窗口（PRD 1.0.7 §2.1 修订 1：沿用系统默认标题栏、不另加高度，最小高度维持 640）
   WINDOW: {
     width: 1280,
     height: 800,
     minWidth: 500,
     minHeight: 640
+  },
+  TITLEBAR_H: 32,                  // 系统默认标题栏高度（约 32px，修订 1）；外壳浮层贴其下沿
+  MENU_BTN: {                      // 「⋯」按钮（修订 1 / D7）：系统三按钮左侧同高并列
+    W: 46,
+    H: 32,
+    AREA_W: 138                    // 系统三按钮区宽度（3×46 估计值，Win 真机校准时可微调）
+  },
+
+  // 大图加载（PRD 1.0.7 §5.3：沿用网页防频控口径）
+  BIGIMAGES: {
+    CONCURRENCY: 3,                // 全局并发 3，勿调大
+    MAX_TRIES: 5,                  // 单张最多 5 次
+    TIMEOUT_MS: 20000,             // 单张超时（对齐网页下载器）
+    AUDIT_DELAY_MS: 2000           // 队列空闲后抽验缓存的起步延迟
   },
 
   // 关闭时等待在途写

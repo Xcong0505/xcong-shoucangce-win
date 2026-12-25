@@ -24,6 +24,11 @@ let ipcWired = false;
 let fakeState = 'idle';
 let promptVisible = false;
 const promptListeners = new Set();
+/* PRD 1.0.7 §3.2：【关于】弹窗的更新检查状态（只检查、不下载） */
+let lastUpdateVersion = '';      // 最近一次发现的可用版本（供关于弹窗行点击再次唤起）
+let aboutResolve = null;         // 当前关于检查的 { promise, resolve }（复用同一次请求，不并发）
+let aboutTimer = null;
+const ABOUT_TIMEOUT_MS = 15000;  // PRD §3.2：检查超时上限 15 秒
 
 /* 更新弹窗可见性：在线提示条据此避让（弹窗优先，不叠加显示）。
    返回 Promise：等提示条隐藏/恢复完成后再继续，保证弹窗与提示条不会同时在 DOM 里 */
@@ -45,7 +50,8 @@ const UI_JS = String.raw`(function () {
   mask.className = 'xc-upd-mask';
   mask.style.position = 'fixed';
   mask.style.inset = '0';
-  mask.style.zIndex = '2147483000';
+  mask.style.top = '32px';            /* PRD 1.0.7 §2.1 修订 1：蒙层只覆盖内容区，不盖系统标题栏 */
+  mask.style.zIndex = '2147483600';
   mask.style.background = 'rgba(34,41,51,.28)';
   mask.style.display = 'flex';
   mask.style.alignItems = 'center';
@@ -199,8 +205,15 @@ async function notesFor(version) {
   }
 }
 
-async function showPrompt(version) {
-  if (skipped) {
+async function showPrompt(version, opts) {
+  /* PRD 1.0.7 §3.2：启动检查的更新弹窗已显示时不重复弹出；
+     【关于】行点击再次唤起（force）不受「本次已跳过」限制 */
+  const force = !!(opts && opts.force);
+  if (promptVisible) {
+    P.log('外壳更新 ' + version + ' 弹窗已显示，不重复弹出');
+    return;
+  }
+  if (skipped && !force) {
     P.log('外壳更新 ' + version + ' 本次已跳过，不再提示');
     return;
   }
@@ -250,6 +263,66 @@ async function fakeRun() {
   }
 }
 
+/* ================= PRD 1.0.7 §3.2：【关于】弹窗的更新检查 ================= */
+
+/** 结束一次关于检查（超时 / 结果事件都会走这里，幂等） */
+function settleAbout(state, version) {
+  if (aboutTimer) { clearTimeout(aboutTimer); aboutTimer = null; }
+  const r = aboutResolve;
+  aboutResolve = null;
+  if (r) r({ state: state || 'failed', version: version || '' });
+}
+
+/** 共享一次 checkForUpdates（启动检查与关于检查不并发） */
+let sharedCheck = null;
+function startCheck() {
+  const { autoUpdater } = require('electron-updater');
+  wireAuto(autoUpdater);
+  if (!sharedCheck) {
+    sharedCheck = Promise.resolve(autoUpdater.checkForUpdates())
+      .catch(err => { settleAbout('failed'); P.log('外壳更新检查失败：' + (err && err.message)); })
+      .finally(() => { sharedCheck = null; });
+  }
+  return sharedCheck;
+}
+
+/**
+ * 【关于】弹窗打开时触发：只检查、不下载；15 秒超时；
+ * 同一次检查进行中则复用结果（不并发）。
+ * 返回 { state: 'checking'|'latest'|'available'|'failed', version }
+ */
+function checkForUpdatesNow() {
+  /* 测试注入（仅未打包构建）：XC_ABOUT_FAKE=latest|available|fail */
+  if (!app.isPackaged) {
+    const st = String(process.env.XC_ABOUT_FAKE || '');
+    if (st === 'latest') return Promise.resolve({ state: 'latest' });
+    if (st === 'available') {
+      const v = process.env.XC_ABOUT_VERSION || '0.0.0';
+      lastUpdateVersion = v;
+      return Promise.resolve({ state: 'available', version: v });
+    }
+    if (st === 'fail') return Promise.resolve({ state: 'failed' });
+  }
+  if (aboutResolve) return aboutResolve.promise;   // 复用同一次检查
+  const entry = {};
+  entry.promise = new Promise(resolve => { entry.resolve = resolve; });
+  aboutResolve = entry;
+  aboutTimer = setTimeout(() => settleAbout('failed'), ABOUT_TIMEOUT_MS);
+  try {
+    startCheck();
+  } catch (e) {
+    settleAbout('failed');
+  }
+  return entry.promise;
+}
+
+/** 【关于】状态行点击：重新唤起更新弹窗（跳过「本次已跳过」限制） */
+async function reshowUpdatePrompt() {
+  if (!lastUpdateVersion) return false;
+  await showPrompt(lastUpdateVersion, { force: true });
+  return true;
+}
+
 function wireAuto(autoUpdater) {
   if (wiredAuto) return;
   wiredAuto = true;
@@ -262,9 +335,17 @@ function wireAuto(autoUpdater) {
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = false;
 
-  autoUpdater.on('update-available', info => { showPrompt(info && info.version || ''); });
+  autoUpdater.on('update-available', info => {
+    const v = (info && info.version) || '';
+    if (v) lastUpdateVersion = v;
+    /* 启动检查弹窗已显示时不重复弹出，只记录版本供【关于】状态行使用 */
+    showPrompt(v);
+    settleAbout('available', v);
+  });
   autoUpdater.on('update-not-available', info => {
-    P.log('外壳已是最新：' + (info && info.version || ''));
+    const v = (info && info.version) || '';
+    P.log('外壳已是最新：' + v);
+    settleAbout('latest', v);
   });
   autoUpdater.on('download-progress', p => {
     call('progress', Math.max(1, Math.round(p.percent || 0)), '正在下载');
@@ -284,6 +365,7 @@ function wireAuto(autoUpdater) {
     busy = false;
     P.log('外壳更新出错：' + (err && err.message));
     call('fail', '更新失败：' + (err && err.message || err));
+    settleAbout('failed');
   });
 }
 
@@ -307,9 +389,7 @@ function scheduleCheck() {
       return;
     }
     try {
-      const { autoUpdater } = require('electron-updater');
-      wireAuto(autoUpdater);
-      autoUpdater.checkForUpdates().catch(err => P.log('外壳更新检查失败：' + (err && err.message)));
+      startCheck();
     } catch (e) {
       P.log('外壳更新器不可用：' + (e && e.message));
     }
@@ -338,5 +418,7 @@ function isPromptVisible() {
 
 module.exports = {
   init, scheduleCheck, simulatePrompt, getFakeState: () => fakeState,
-  isPromptVisible, onPromptChange, notePageLoad
+  isPromptVisible, onPromptChange, notePageLoad,
+  checkForUpdatesNow, reshowUpdatePrompt,
+  getLastUpdateVersion: () => lastUpdateVersion
 };

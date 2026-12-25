@@ -1,9 +1,11 @@
 /* ============================================================
    主进程：窗口 / 单实例 / 本地服务 / 快捷键 / 关闭等待在途写
+   PRD 1.0.7：系统标题栏 + 「⋯」菜单（shell-ui.js 注入）、关于 / 配置飞书 /
+   大图加载弹窗 IPC、在线状态 R1–R7（online.js，修订 2 口径）
    ============================================================ */
 'use strict';
 
-const { app, BrowserWindow, Menu, dialog, session, ipcMain } = require('electron');
+const { app, BrowserWindow, Menu, dialog, session, ipcMain, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -16,12 +18,16 @@ const U = require('./updater');
 const { createOnlineStatus } = require('./online');
 const CacheCap = require('./cache-cap');
 const createBootstrap = require('./bootstrap');
+const ShellUI = require('./shell-ui');
+const { createBigImages } = require('./bigimages');
 
 const PKG = require('../package.json');
 const ARGS = new Set(process.argv.slice(1).filter(a => a.startsWith('--')));
 const SMOKE = ARGS.has('--smoke') || ARGS.has('--smoke-app');
 const DEEP_SMOKE = ARGS.has('--smoke-app');
 const UPDATE_SMOKE = ARGS.has('--smoke-update');
+/* UI 证据冒烟（PRD 1.0.7 修订1）：标题栏/「⋯」菜单/弹窗/toast 截图与断言 */
+const UI_SMOKE = ARGS.has('--smoke-ui');
 
 /* Chromium 磁盘缓存上限 1GB（PRD §2.3）：必须在 app ready 之前设置 */
 app.commandLine.appendSwitch('disk-cache-size', String(1024 * 1024 * 1024));
@@ -33,6 +39,8 @@ let online = null;          // 在线状态监测（PRD 1.0.5：本地服务健�
 let bootstrapping = false;   // 首启加载页阶段：真实页面还没就绪
 let bootstrap = null;
 let pageReadyRan = false;
+let pageLoadedOk = false;    // 最近一次主文档是否加载成功（PRD 1.0.7 §6 R4 pageReady）
+let bigimages = null;        // 大图加载（PRD 1.0.7 §5）
 
 /* res\web\VERSION（如 v3.3.2）：随 xc:boot 下发给 preload 做版本对齐 */
 function readWebVersion() {
@@ -114,6 +122,12 @@ async function boot() {
   /* 飞书探针地址覆盖（仅测试用，如本地翻转代理）；未打包不读，正式版恒为空 */
   const probeFeishuBase = !app.isPackaged ? String(process.env.XC_FEISHU_BASE || '') : '';
   if (probeFeishuBase) P.log('在线探针测试：飞书探针地址已覆盖（仅测试构建）');
+  /* 慢线路 / 首次失败注入（§6.3 验收用例 1/2/3/4/15）；未打包不读，正式版恒关闭 */
+  const cfDelayMs = !app.isPackaged ? Math.max(0, Number(process.env.XC_CF_DELAY_MS) || 0) : 0;
+  const cfFailFirst = !app.isPackaged && process.env.XC_CF_FAIL_FIRST === '1';
+  if (cfDelayMs || cfFailFirst) {
+    P.log('在线探针测试注入：XC_CF_DELAY_MS=' + cfDelayMs + ' XC_CF_FAIL_FIRST=' + (cfFailFirst ? 1 : 0) + '（仅测试构建）');
+  }
 
   server = await startServer({
     webDir: P.webDir(),
@@ -134,6 +148,8 @@ async function boot() {
     },
     functionsDir: path.join(P.localServerDir(), 'functions'),
     probeForce: /^(cf-fail|feishu-fail|all-fail)$/.test(probeForce) ? probeForce : '',
+    cfDelayMs,
+    cfFailFirst,
     feishuBase: probeFeishuBase
   });
 
@@ -156,6 +172,10 @@ async function boot() {
     show: false,
     title: '小葱收藏册',
     backgroundColor: '#EEF0F6',
+    /* PRD 1.0.7 §2 修订1：系统默认标题栏（不设自定义高度），叠加系统三按钮；
+       外壳自绘「⋯」菜单按钮由 shell-ui.js 注入网页内容区右上角 */
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#EEF0F6', symbolColor: '#222933' },
     autoHideMenuBar: true,
     webPreferences: {
       contextIsolation: true,
@@ -187,12 +207,182 @@ async function boot() {
     win: () => win,
     bootstrapping: () => bootstrapping,
     promptVisible: () => U.isPromptVisible(),
-    reload: () => { if (win && !win.isDestroyed()) win.reload(); }
+    reload: () => { if (win && !win.isDestroyed()) win.reload(); },
+    /* PRD 1.0.7 §6 R4：全断恢复时页面未就绪才自动重载 */
+    pageReady: () => pageLoadedOk,
+    /* PRD 1.0.7 修订2③：外壳三弹窗（关于/配置飞书/大图加载，含清除确认）打开、
+       网页弹窗打开或输入框聚焦，都算「编辑中」，恢复时跳过自动刷新只撤条记日志 */
+    isEditing: async () => {
+      const w = win;
+      if (!w || w.isDestroyed()) return false;
+      try {
+        return await w.webContents.executeJavaScript(`(() => {
+          if (document.querySelector('.xc-dlg-mask')) return true;
+          if (document.body && document.body.classList.contains('ck-modal-open')) return true;
+          const a = document.activeElement;
+          return !!(a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable));
+        })()`);
+      } catch (e) { return false; }
+    }
   });
   U.onPromptChange(() => (online ? online.refreshBanner() : null));
   ipcMain.on('xc:online-retry', e => {
     if (!win || win.isDestroyed() || e.sender !== win.webContents) return;
     if (online) online.retry();
+  });
+
+  /* 大图加载（PRD 1.0.7 §5）：预载 item.poster 大图进 Chromium 磁盘缓存；
+     账本 data\bigimages.json 只记已完成条目；关弹窗不打断后台下载 */
+  bigimages = createBigImages({ win, log: P.log });
+
+  /* ---------- PRD 1.0.7 §3/§4/§5 外壳菜单弹窗 IPC ---------- */
+  const fromShell = e => !win || win.isDestroyed() || e.sender !== win.webContents;
+
+  /** §3 关于：三版本信息（缺省由前端映射为 — / 读取失败 / 未安装） */
+  ipcMain.handle('xc:about-info', async e => {
+    if (fromShell(e)) return null;
+    const resV = R.installedVersion();
+    return {
+      shell: PKG.version,
+      web: readWebVersion(),
+      res: resV === '0.0.0' ? '' : resV
+    };
+  });
+
+  /** §3 关于：后台检查更新（只查不下载）；进行中的检查复用不并发，15 秒超时 */
+  ipcMain.handle('xc:about-check', async e => {
+    if (fromShell(e)) return null;
+    try { return await U.checkForUpdatesNow(); } catch (err) { return { state: 'failed' }; }
+  });
+
+  /** §3 关于：状态行点击后再次唤起更新弹窗（稍后关闭后仍可重看） */
+  ipcMain.handle('xc:about-reshow', async e => {
+    if (fromShell(e)) return false;
+    return U.reshowUpdatePrompt();
+  });
+
+  /** §4 配置飞书：只回 configured + appId，绝不回 secret */
+  ipcMain.handle('xc:feishu-info', async e => {
+    if (fromShell(e)) return null;
+    const cur = P.readConfig();
+    const f = (cur.feishu && typeof cur.feishu === 'object') ? cur.feishu : {};
+    return {
+      configured: !!(String(f.app_id || '') && String(f.app_secret || '')),
+      appId: String(f.app_id || '')
+    };
+  });
+
+  /* §4.3 失败原因白名单（五选一）：白名单外一律按「飞书服务异常」上报 */
+  const FEISHU_REASONS = ['凭据无效或已过期', '应用未开通多维表格权限', 'App ID 或 App Secret 为空', '网络不可用或超时', '飞书服务异常'];
+
+  /** §4 配置飞书：测试连接（只测不写）。凭据仅在本请求内使用，绝不进日志/回报。
+      App ID 未变且 Secret 留空 → 复用已存 secret；App ID 变了且 Secret 留空 → 保持为空
+      （服务端会报「App ID 或 App Secret 为空」，保存按钮不会解锁）。 */
+  ipcMain.handle('xc:feishu-test', async (e, payload) => {
+    if (fromShell(e)) return { ok: false, reason: '飞书服务异常' };
+    /* 测试注入（仅未打包构建）：XC_FEISHU_TEST_FAKE=ok | fail:<白名单原因>
+       —— UI 冒烟用假凭据走通成功/失败路径，不真正请求飞书，也不涉及任何真实凭据 */
+    if (!app.isPackaged) {
+      const fake = String(process.env.XC_FEISHU_TEST_FAKE || '');
+      if (fake === 'ok') return { ok: true, reason: '' };
+      if (fake.indexOf('fail:') === 0) {
+        const r = fake.slice(5);
+        return { ok: false, reason: FEISHU_REASONS.indexOf(r) >= 0 ? r : '飞书服务异常' };
+      }
+    }
+    payload = payload || {};
+    const cur = P.readConfig();
+    const saved = (cur.feishu && typeof cur.feishu === 'object') ? cur.feishu : {};
+    const appId = String(payload.appId || '').trim();
+    let appSecret = String(payload.appSecret || '');
+    if (!appSecret && appId && appId === String(saved.app_id || '')) appSecret = String(saved.app_secret || '');
+    if (!server || !server.port) return { ok: false, reason: '网络不可用或超时' };
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 25000);   // 服务端两段各 10 秒超时，留余量
+    try {
+      const r = await fetch(server.url + '/api/feishu-test', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          cookie: 'xc_shell=' + token,
+          referer: server.url + '/'
+        },
+        body: JSON.stringify({ appId, appSecret }),
+        signal: ac.signal
+      });
+      if (!r.ok) return { ok: false, reason: '飞书服务异常' };
+      const j = await r.json();
+      const ok = !!(j && j.ok);
+      const reason = ok ? '' : (FEISHU_REASONS.indexOf(j && j.reason) >= 0 ? j.reason : '飞书服务异常');
+      return { ok, reason };
+    } catch (err) {
+      return { ok: false, reason: '网络不可用或超时' };
+    } finally {
+      clearTimeout(t);
+    }
+  });
+
+  /** §4 配置飞书：保存（原子写，保留 window/port/cachedAppToken）→ 作废 token 缓存 → 强制重探。
+      日志只记「飞书直连配置已更新」，凭据不进任何日志。 */
+  ipcMain.handle('xc:feishu-save', async (e, payload) => {
+    if (fromShell(e)) return { ok: false };
+    payload = payload || {};
+    try {
+      const cur = P.readConfig();
+      const saved = (cur.feishu && typeof cur.feishu === 'object') ? cur.feishu : {};
+      const appId = String(payload.appId || '').trim();
+      let appSecret = String(payload.appSecret || '');
+      if (!appSecret && appId && appId === String(saved.app_id || '')) appSecret = String(saved.app_secret || '');
+      if (!appId || !appSecret) return { ok: false };
+      P.writeConfig({ feishu: Object.assign({}, saved, { app_id: appId, app_secret: appSecret }) });
+      P.log('飞书直连配置已更新');
+      if (server && server.invalidateHealth) server.invalidateHealth();
+      if (online) online.forceReprobe();
+      return { ok: true };
+    } catch (err) {
+      P.log('飞书直连配置保存失败：' + (err && err.message || err));
+      return { ok: false };
+    }
+  });
+
+  /** §4 配置飞书：清除（删 app_id/app_secret/cachedAppToken，改回云端通道 feishu:'na'） */
+  ipcMain.handle('xc:feishu-clear', async e => {
+    if (fromShell(e)) return { ok: false };
+    try {
+      const cur = P.readConfig();
+      const saved = (cur.feishu && typeof cur.feishu === 'object') ? cur.feishu : {};
+      P.writeConfig({ feishu: Object.assign({}, saved, { app_id: '', app_secret: '', cachedAppToken: '' }) });
+      P.log('飞书直连配置已清除');
+      if (server && server.invalidateHealth) server.invalidateHealth();
+      if (online) online.forceReprobe();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false };
+    }
+  });
+
+  /** §5 大图加载：打开弹窗即自动开始（幂等），返回 5 行快照 */
+  ipcMain.handle('xc:bigimages-start', async e => {
+    if (fromShell(e) || !bigimages) return { rows: [], ready: false };
+    try { return await bigimages.open(); } catch (err) { return { rows: [], ready: false }; }
+  });
+
+  /** §5 大图加载：行操作 pause / continue（continue 重置 permanent） */
+  ipcMain.handle('xc:bigimages-row', async (e, payload) => {
+    if (fromShell(e) || !bigimages) return { rows: [], ready: false };
+    payload = payload || {};
+    try {
+      return await bigimages.rowAction(String(payload.tab || ''), String(payload.action || ''));
+    } catch (err) { return { rows: [], ready: false }; }
+  });
+
+  /** §4 配置飞书：系统浏览器打开外链（仅 https） */
+  ipcMain.handle('xc:open-external', async (e, url) => {
+    if (fromShell(e)) return { ok: false };
+    const u = String(url || '');
+    if (!/^https:\/\//i.test(u)) return { ok: false };
+    try { await shell.openExternal(u); return { ok: true }; } catch (err) { return { ok: false }; }
   });
 
   /* F5 刷新 / DevTools（正式版也保留，验收与排错用） */
@@ -213,6 +403,7 @@ async function boot() {
   win.webContents.on('did-fail-load', (e, code, desc, url, isMainFrame) => {
     if (isMainFrame === false) return;
     P.log(`did-fail-load ${code} ${desc} ${url}`);
+    pageLoadedOk = false;
     if (SMOKE) return finishSmoke(1, { error: `${code} ${desc}` });
     if (bootstrapping) return;             // 首启加载页期间不显示提示条
     if (online) online.markLoadFailed();
@@ -258,10 +449,15 @@ async function boot() {
      落外壳版本、确认资源包健康、起在线监测与两条更新通道的后台检查；
      之后每次重载（F5 / 自动刷新）把当前档位提示条补注入 */
   win.webContents.on('did-finish-load', () => {
+    pageLoadedOk = true;
+    /* PRD 1.0.7 §2 修订1：标题栏拖拽区 / 「⋯」菜单 / 外壳弹窗（每次页面加载后注入，幂等；
+       首启加载页同样注入，大图加载因数据未就绪自动置灰） */
+    ShellUI.install(win.webContents);
     if (bootstrapping) {
       if (bootstrap) bootstrap.start();
       return;
     }
+    if (bigimages) bigimages.resetHelper();   // 页面重载后大图预热 helper 需重新注入
     U.notePageLoad();                        // 新页面里更新弹窗 DOM 已不存在
     if (pageReadyRan) {
       if (online) online.resyncBanner();
@@ -296,6 +492,7 @@ async function boot() {
 
   win.loadURL(server.url + '/');
 
+  if (UI_SMOKE) return runUiSmoke();
   if (SMOKE) {
     if (ARGS.has('--smoke-window')) return runWindowSmoke();
     runSmoke();
@@ -458,6 +655,266 @@ async function runUpdateSmoke() {
   }
 }
 
+/* ---------- UI 证据冒烟（--smoke-ui，仅开发/测试）：修订1 标题栏与「⋯」菜单、
+   §3/§4/§5 弹窗、toast 的截图与断言。截图落 .dev\ui-smoke-1.0.7\，结果打 UI_SMOKE_RESULT。
+   飞书路径用假凭据 + XC_FEISHU_TEST_FAKE 注入；大图加载在数据未就绪时用数据桩截版式。 ---------- */
+async function runUiSmoke() {
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const shots = [];
+  const checks = [];
+  const check = (name, cond, detail) => checks.push({ name, ok: !!cond, detail: detail === undefined ? '' : String(detail) });
+  const shot = async name => {
+    const dir = path.join(app.getAppPath(), '.dev', 'ui-smoke-1.0.7');
+    fs.mkdirSync(dir, { recursive: true });
+    const p = path.join(dir, name);
+    fs.writeFileSync(p, (await win.webContents.capturePage()).toPNG());
+    shots.push(p);
+    return p;
+  };
+  const js = code => win.webContents.executeJavaScript(code);
+
+  try {
+    await new Promise(resolve => {
+      if (!win.webContents.isLoading()) return resolve();
+      win.webContents.once('did-finish-load', () => resolve());
+      setTimeout(resolve, 30000);
+    });
+    if (!win.isVisible()) { win.showInactive(); await sleep(600); }
+    await sleep(1200);
+    check('外壳 UI 已注入', await js('!!window.__xcShellUI'));
+
+    /* ---- 阶段 A：首启加载页（无 res\web）——修订1 要求的新截图之一 ---- */
+    if (bootstrapping) {
+      await shot('ui-loading.png');
+      await js("document.getElementById('xc-menu-btn').click(); true");
+      await sleep(400);
+      const menu = await js(`(() => {
+        const panel = document.getElementById('xc-menu-panel');
+        const items = [...panel.querySelectorAll('.xc-menu-item')];
+        return { open: panel.style.display !== 'none', texts: items.map(i => i.textContent.trim()),
+                 bigimgDisabled: !!(items[2] && items[2].classList.contains('xc-disabled')) };
+      })()`);
+      await shot('ui-loading-menu.png');
+      check('加载页菜单展开：关于/配置飞书/大图加载', menu.open && menu.texts.join(',') === '关于,配置飞书,大图加载', menu.texts.join(','));
+      check('加载页（数据未就绪）：大图加载置灰', menu.bigimgDisabled === true);
+      return finishUiSmoke(shots, checks);
+    }
+
+    /* ---- 阶段 B：标题栏几何（修订1）---- */
+    const geo = await js(`(() => {
+      const b = document.getElementById('xc-menu-btn');
+      const r = b ? b.getBoundingClientRect() : null;
+      const lock = document.querySelector('.lock-screen');
+      return {
+        btn: r ? { w: Math.round(r.width), h: Math.round(r.height), right: Math.round(window.innerWidth - r.right) } : null,
+        bodyPad: getComputedStyle(document.body).paddingTop,
+        lockVisible: !!lock && getComputedStyle(lock).display !== 'none',
+        lockTop: lock ? getComputedStyle(lock).top : null
+      };
+    })()`);
+    check('「⋯」按钮 46×32、右偏移 138（系统三按钮左侧）',
+      geo.btn && geo.btn.w === 46 && geo.btn.h === 32 && geo.btn.right === 138, JSON.stringify(geo.btn));
+    check('内容区避开标题栏：body padding-top 32px', geo.bodyPad === '32px', geo.bodyPad);
+    if (geo.lockVisible) check('锁屏位于标题栏下方（top 32px）', geo.lockTop === '32px', geo.lockTop);
+    await shot(geo.lockVisible ? 'ui-lock.png' : 'ui-page.png');
+
+    /* ---- hover 态：真实鼠标移入「⋯」按钮 ---- */
+    const c = await js(`(() => {
+      const r = document.getElementById('xc-menu-btn').getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    win.webContents.sendInputEvent({ type: 'mouseMove', x: c.x, y: c.y });
+    await sleep(350);
+    const hoverBg = await js("getComputedStyle(document.getElementById('xc-menu-btn')).backgroundColor");
+    check('hover 背景 rgba(34,41,51,.06)', hoverBg === 'rgba(34, 41, 51, 0.06)', hoverBg);
+    await shot('ui-menu-btn-hover.png');
+
+    /* ---- 菜单展开 + 键盘选择 ---- */
+    await js("document.getElementById('xc-menu-btn').click(); true");
+    await sleep(400);
+    await shot('ui-menu-open.png');
+    await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); true");
+    await sleep(200);
+    const sel = await js(`(() => {
+      const s = document.querySelector('#xc-menu-panel .xc-menu-item.xc-sel');
+      return s ? s.textContent.trim() : '';
+    })()`);
+    check('键盘 ↓ 选中第一项「关于」', sel === '关于', sel);
+    await shot('ui-menu-keyboard.png');
+    await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true");
+    await sleep(300);
+
+    /* ---- §3 关于弹窗 ---- */
+    await js('window.__xcShellUI.openAbout(); true');
+    await sleep(900);
+    const about = await js(`(() => {
+      const dlg = document.querySelector('.xc-dlg-about');
+      if (!dlg) return null;
+      const st = dlg.querySelector('.xc-about-status');
+      return {
+        rows: [...dlg.querySelectorAll('.xc-ver-row')].map(r => r.textContent.replace(/\\s+/g, ' ').trim()),
+        status: st ? st.textContent : '', clickable: !!(st && st.classList.contains('xc-clickable'))
+      };
+    })()`);
+    await shot('ui-about.png');
+    check('关于弹窗：三版本行', about && about.rows.length === 3, about && about.rows.join(' | '));
+    check('关于弹窗：状态行文案（三选一）', about && /当前已经是最新版本|发现新版本 v|检测更新失败，点击重试/.test(about.status), about && about.status);
+    /* 状态行可点时再次唤起更新弹窗（§3）；notesFor 取改版要点最长 8 秒，轮询等蒙层 */
+    if (about && about.clickable) {
+      await js("document.querySelector('.xc-about-status').click(); true");
+      let maskUp = false;
+      for (let i = 0; i < 20 && !maskUp; i++) {
+        await sleep(500);
+        maskUp = await js("!!document.querySelector('.xc-upd-mask')");
+      }
+      if (maskUp) await shot('ui-update-reshow.png');
+      check('状态行点击再次唤起更新弹窗', maskUp === true);
+      await js("(() => { const b = document.querySelector('.xc-upd-mask button'); if (b) b.click(); return true; })()");
+      await sleep(400);
+    }
+    await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true");
+    await sleep(300);
+
+    /* ---- §4 配置飞书弹窗 ---- */
+    const fakeTest = String(process.env.XC_FEISHU_TEST_FAKE || '');
+    await js('window.__xcShellUI.openFeishu(); true');
+    await sleep(600);
+    const fs0 = await js(`(() => {
+      const dlg = document.querySelector('.xc-dlg-feishu');
+      if (!dlg) return null;
+      const save = [...dlg.querySelectorAll('.xc-btn')].find(b => b.textContent === '保存');
+      return { status: dlg.querySelector('.xc-fs-status').textContent, saveDisabled: save ? save.disabled : true };
+    })()`);
+    await shot('ui-feishu-open.png');
+    check('配置飞书：状态行文案', fs0 && /当前：(未配置（走云端通道）|已配置（直连飞书）)/.test(fs0.status), fs0 && fs0.status);
+    check('配置飞书：未测试前保存禁用', fs0 && fs0.saveDisabled === true);
+    /* 填假凭据 → 测试连接 */
+    await js(`(() => {
+      const inputs = document.querySelectorAll('.xc-dlg-feishu .xc-input');
+      inputs[0].value = 'cli_uismoke0000';
+      inputs[0].dispatchEvent(new Event('input', { bubbles: true }));
+      inputs[1].value = 'fake_secret_uismoke';
+      inputs[1].dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    await js(`(() => {
+      const b = [...document.querySelectorAll('.xc-dlg-feishu .xc-btn')].find(x => x.textContent.indexOf('测试') === 0);
+      b.click(); return true;
+    })()`);
+    await sleep(700);
+    const testRes = await js(`(() => {
+      const dlg = document.querySelector('.xc-dlg-feishu');
+      const r = dlg.querySelector('.xc-fs-result');
+      const save = [...dlg.querySelectorAll('.xc-btn')].find(b => b.textContent === '保存');
+      return { text: r ? r.textContent : '', saveDisabled: save ? save.disabled : true };
+    })()`);
+    await shot('ui-feishu-test.png');
+    if (fakeTest === 'ok') {
+      check('测试成功文案「✅ 连接成功，飞书直连可用」', testRes.text === '✅ 连接成功，飞书直连可用', testRes.text);
+      check('测试通过后保存解锁', testRes.saveDisabled === false);
+      /* 保存 → toast（§4.4） */
+      await js(`(() => {
+        const b = [...document.querySelectorAll('.xc-dlg-feishu .xc-btn')].find(x => x.textContent === '保存');
+        b.click(); return true;
+      })()`);
+      await sleep(500);
+      const toast1 = await js("(() => { const t = document.querySelector('#xc-toast-root .xc-toast'); return t ? t.textContent : ''; })()");
+      await shot('ui-toast-saved.png');
+      check('保存 toast「✅ 已保存，正在切换为飞书直连」', toast1 === '✅ 已保存，正在切换为飞书直连', toast1);
+      /* 已配置态 → 清除确认 → 清除 toast（§4.5） */
+      await js('window.__xcShellUI.openFeishu(); true');
+      await sleep(600);
+      const fs1 = await js("document.querySelector('.xc-dlg-feishu .xc-fs-status').textContent");
+      await shot('ui-feishu-configured.png');
+      check('保存后再开：已配置（直连飞书）、secret 不回显',
+        fs1 === '当前：已配置（直连飞书）' &&
+        (await js("document.querySelectorAll('.xc-dlg-feishu .xc-input')[1].value === ''")));
+      await js(`(() => {
+        const b = [...document.querySelectorAll('.xc-dlg-feishu .xc-btn')].find(x => x.textContent === '清除配置');
+        b.click(); return true;
+      })()`);
+      await sleep(400);
+      const confirmText = await js(`(() => {
+        const d = document.querySelector('.xc-dlg-confirm .xc-fs-desc');
+        return d ? d.textContent : '';
+      })()`);
+      await shot('ui-feishu-clear-confirm.png');
+      check('清除确认文案（逐字）', confirmText === '清除后本机将改回云端通道，确定清除？', confirmText);
+      await js(`(() => {
+        const b = [...document.querySelectorAll('.xc-dlg-confirm .xc-btn')].find(x => x.textContent === '清除');
+        b.click(); return true;
+      })()`);
+      await sleep(500);
+      const toast2 = await js("(() => { const ts = [...document.querySelectorAll('#xc-toast-root .xc-toast')]; return ts.length ? ts[ts.length - 1].textContent : ''; })()");
+      await shot('ui-toast-cleared.png');
+      check('清除 toast「✅ 已清除，已改回云端通道」', toast2 === '✅ 已清除，已改回云端通道', toast2);
+    } else {
+      check('测试失败文案「⚠️ 连接失败：{白名单原因}」',
+        testRes.text === '⚠️ 连接失败：' + fakeTest.slice(5), testRes.text);
+      check('测试失败保存保持禁用', testRes.saveDisabled === true);
+    }
+    await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true");
+    await sleep(300);
+
+    /* ---- §5 大图加载弹窗（数据未就绪时用数据桩截 5 行版式） ---- */
+    await js(`(() => {
+      if (typeof Store === 'undefined' || !Store || !Store.db || !Store.db.items) {
+        window.TABS = ['电影', '剧集', '综艺', '动画', '游戏'];
+        window.Store = { db: { items: [] } };
+      }
+      const app = document.getElementById('app');
+      if (app) app.hidden = false;
+      return true;
+    })()`);
+    await js('window.__xcShellUI.openBigImages(); true');
+    await sleep(1500);
+    const bi = await js(`(() => {
+      const rows = [...document.querySelectorAll('.xc-dlg-bigimg .xc-dl-row')];
+      return {
+        names: rows.map(r => r.querySelector('.xc-dl-name') ? r.querySelector('.xc-dl-name').textContent : ''),
+        counts: rows.map(r => r.querySelector('.xc-dl-count') ? r.querySelector('.xc-dl-count').textContent : ''),
+        acts: rows.map(r => { const a = r.querySelector('.xc-dl-act'); return a ? a.dataset.act : ''; })
+      };
+    })()`);
+    await shot('ui-bigimages.png');
+    check('大图加载弹窗：5 行（电影/剧集/综艺/动画/游戏）', bi.names.join(',') === '电影,剧集,综艺,动画,游戏', bi.names.join(','));
+    check('大图加载行：计数与操作按钮渲染', bi.counts.length === 5 && bi.acts.every(a => ['download', 'pause', 'check'].indexOf(a) >= 0), JSON.stringify(bi.counts));
+    await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true");
+    await sleep(300);
+    win.reload();            // 清掉数据桩，恢复真实页面
+    await sleep(1500);
+
+    /* ---- 最小尺寸 500×640（修订1） ---- */
+    const prev = win.getBounds();
+    win.setBounds({ x: Math.max(0, prev.x), y: Math.max(0, prev.y), width: C.WINDOW.minWidth, height: C.WINDOW.minHeight });
+    await sleep(600);
+    await shot('ui-min-size.png');
+    const b2 = win.getBounds();
+    check('最小尺寸 500×640 生效', b2.width >= C.WINDOW.minWidth && b2.height >= C.WINDOW.minHeight, JSON.stringify(b2));
+    win.setBounds(prev);
+
+    return finishUiSmoke(shots, checks);
+  } catch (e) {
+    checks.push({ name: '套件异常', ok: false, detail: String(e && e.stack || e) });
+    return finishUiSmoke(shots, checks);
+  }
+}
+
+function finishUiSmoke(shots, checks) {
+  const failed = checks.filter(c => !c.ok);
+  const result = { version: PKG.version, pass: checks.length - failed.length, fail: failed.length, shots, checks };
+  /* 结果先落盘再打日志：mac 上 app.exit 偶发不退出时证据不丢 */
+  try {
+    const dir = path.join(app.getAppPath(), '.dev', 'ui-smoke-1.0.7');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'result-' + Date.now() + '.json'), JSON.stringify(result, null, 2));
+  } catch (e) { /* 忽略 */ }
+  console.log('UI_SMOKE_RESULT ' + JSON.stringify(result));
+  try { if (server) server.close(); } catch (e) { /* 忽略 */ }
+  /* 测试冒烟专用：直接进程级强退（mac 上 app.exit 偶发不退出，会挂住进程） */
+  process.exit(failed.length ? 1 : 0);
+}
+
 function finishSmoke(code, payload) {
   console.log('SMOKE_RESULT ' + JSON.stringify(payload));
   try { if (server) server.close(); } catch (e) { /* 忽略 */ }
@@ -467,5 +924,6 @@ function finishSmoke(code, payload) {
 app.on('window-all-closed', () => app.quit());
 app.on('will-quit', () => {
   if (online) online.stop();
+  if (bigimages) bigimages.stop();
   try { if (server) server.close(); } catch (e) { /* 忽略 */ }
 });

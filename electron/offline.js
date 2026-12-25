@@ -45,7 +45,7 @@ function applyScript(tier) {
     + '    el = document.createElement("div");\n'
     + '    el.id = ' + JSON.stringify(BANNER_ID) + ';\n'
     + '    el.setAttribute("data-xc-shell", "status-bar");\n'
-    + '    el.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:2147483647;"\n'
+    + '    el.style.cssText = "position:fixed;top:32px;left:0;right:0;z-index:2147483400;"\n'
     + '      + "display:flex;align-items:center;box-sizing:border-box;min-height:40px;"\n'
     + '      + "padding:4px 12px;"\n'
     + '      + "font:400 12px/20px \\"PingFang SC\\",\\"Microsoft YaHei\\",sans-serif;";\n'

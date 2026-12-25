@@ -35,6 +35,8 @@ const cacheDir = () => path.join(dataDir(), 'cache');
 const logsDir = () => path.join(dataDir(), 'logs');
 const currentFile = () => path.join(rootDir(), 'current.json');
 const configFile = () => path.join(dataDir(), 'config.json');
+/* 大图加载账本（PRD 1.0.7 §5.3）：只记已完成条目，重启后保留；不写网页 localStorage */
+const bigImagesFile = () => path.join(dataDir(), 'bigimages.json');
 
 function ensureDirs() {
   for (const d of [rootDir(), resDir(), dataDir(), cacheDir(), logsDir()]) {
@@ -84,7 +86,7 @@ function log(line) {
 
 module.exports = {
   rootDir, resDir, webDir, localServerDir, dataDir, cacheDir, logsDir,
-  currentFile, configFile,
+  currentFile, configFile, bigImagesFile,
   ensureDirs, readJson, writeJsonAtomic,
   readCurrent, writeCurrent, readConfig, writeConfig, log
 };
