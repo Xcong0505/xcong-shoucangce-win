@@ -952,6 +952,9 @@ function finishUiSmoke(shots, checks) {
   } catch (e) { /* 忽略 */ }
   console.log('UI_SMOKE_RESULT ' + JSON.stringify(result));
   try { if (server) server.close(); } catch (e) { /* 忽略 */ }
+  /* 停掉大图抽验定时器与窗口状态定时器：mac 上进程退出前残留定时器会在窗口销毁后抛错弹窗 */
+  try { if (bigimages) bigimages.stop(); } catch (e) { /* 忽略 */ }
+  try { if (online) online.stop(); } catch (e) { /* 忽略 */ }
   /* 测试冒烟专用：直接进程级强退（mac 上 app.exit 偶发不退出，会挂住进程） */
   process.exit(failed.length ? 1 : 0);
 }

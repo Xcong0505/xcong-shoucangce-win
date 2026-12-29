@@ -341,6 +341,7 @@ function createBigImages(opt) {
 
   function auditNext() {
     if (auditing || stopped) return;
+    if (!win || win.isDestroyed()) return;
     if (active.size || queue.length) return;
     // 当前视图大类优先，其余按面板顺序
     const order = [];
@@ -358,16 +359,26 @@ function createBigImages(opt) {
     audited.add(pick.url);
     auditing = true;
     const t0 = Date.now();
-    win.webContents.executeJavaScript(
-      'window.__xcBi.warm(' + JSON.stringify(pick.url) + ', ' + TIMEOUT_MS + ', ' + (pick.sameOrigin ? 'true' : 'false') + ')'
-    ).then(
+    let run;
+    try {
+      run = win.webContents.executeJavaScript(
+        'window.__xcBi.warm(' + JSON.stringify(pick.url) + ', ' + TIMEOUT_MS + ', ' + (pick.sameOrigin ? 'true' : 'false') + ')'
+      );
+    } catch (e) {
+      /* 窗口在定时器回调到达前被销毁：静默放弃本轮抽验 */
+      auditing = false;
+      return;
+    }
+    run.then(
       () => {
         auditing = false;
+        if (stopped || !win || win.isDestroyed()) return;
         const hit = (Date.now() - t0) < 300;
-        setTimeout(() => auditKick(), hit ? 0 : 600);
+        setTimeout(() => { if (!stopped && win && !win.isDestroyed()) auditKick(); }, hit ? 0 : 600);
       },
       () => {
         auditing = false;
+        if (stopped) return;
         // 缓存丢失且重取失败：作废账本，交回队列
         const lt = ledger.tabs[pick.tab];
         if (lt && lt[pick.id]) { delete lt[pick.id]; saveLedger(); }

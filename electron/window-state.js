@@ -38,9 +38,12 @@ function loadState(cfg) {
 function attach(win, save) {
   let timer = null;
   const snapshot = () => {
-    const maximized = win.isMaximized();
-    const b = maximized ? win.getNormalBounds() : win.getBounds();
-    save({ x: b.x, y: b.y, width: b.width, height: b.height, maximized });
+    if (!win || win.isDestroyed()) return;   // 定时器可能在窗口销毁后才触发：跳过写状态
+    try {
+      const maximized = win.isMaximized();
+      const b = maximized ? win.getNormalBounds() : win.getBounds();
+      save({ x: b.x, y: b.y, width: b.width, height: b.height, maximized });
+    } catch (e) { /* 窗口已销毁：不再写状态 */ }
   };
   const debounced = () => {
     clearTimeout(timer);
