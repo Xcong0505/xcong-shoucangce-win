@@ -28,7 +28,10 @@ const promptListeners = new Set();
 let lastUpdateVersion = '';      // 最近一次发现的可用版本（供关于弹窗行点击再次唤起）
 let aboutResolve = null;         // 当前关于检查的 { promise, resolve }（复用同一次请求，不并发）
 let aboutTimer = null;
-const ABOUT_TIMEOUT_MS = 15000;  // PRD §3.2：检查超时上限 15 秒
+/* PRD §3.2：检查超时上限 15 秒；未打包构建可用 XC_ABOUT_TIMEOUT_MS 覆写（仅测试注入） */
+const ABOUT_TIMEOUT_MS = (!app.isPackaged && Number(process.env.XC_ABOUT_TIMEOUT_MS) > 0)
+  ? Math.min(Number(process.env.XC_ABOUT_TIMEOUT_MS), 60000)
+  : 15000;
 
 /* 更新弹窗可见性：在线提示条据此避让（弹窗优先，不叠加显示）。
    返回 Promise：等提示条隐藏/恢复完成后再继续，保证弹窗与提示条不会同时在 DOM 里 */
@@ -270,7 +273,9 @@ function settleAbout(state, version) {
   if (aboutTimer) { clearTimeout(aboutTimer); aboutTimer = null; }
   const r = aboutResolve;
   aboutResolve = null;
-  if (r) r({ state: state || 'failed', version: version || '' });
+  /* aboutResolve 存的是 { promise, resolve } 包装对象（见 checkForUpdatesNow），
+     不是函数本身；1.0.7 误写成 r(...) 导致超时/结果事件时主进程抛 TypeError 崩溃 */
+  if (r && typeof r.resolve === 'function') r.resolve({ state: state || 'failed', version: version || '' });
 }
 
 /** 共享一次 checkForUpdates（启动检查与关于检查不并发） */

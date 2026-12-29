@@ -38,16 +38,22 @@ const UI_JS = String.raw`(function () {
     '.lock-screen { top: ' + TB + 'px !important; }',
     '.ck-overlay { top: ' + TB + 'px !important; }',
 
-    /* 标题栏拖动条 + 「⋯」按钮 */
+    /* 标题栏拖动条 + 左上品牌（icon+标题）+「⋯」按钮
+       PRD 1.0.8：外框（标题栏）改为标题色 #222933，icon 改为浅背景色 #EEF0F6 */
     '#xc-titlebar { position: fixed; top: 0; left: 0; right: 0; height: ' + BTN_H + 'px;'
-      + ' z-index: 2147483420; -webkit-app-region: drag; }',
+      + ' z-index: 2147483420; -webkit-app-region: drag; background: #222933; }',
+    '#xc-brand { position: absolute; left: 12px; top: 0; height: ' + BTN_H + 'px;'
+      + ' display: flex; align-items: center; gap: 8px; pointer-events: none;'
+      + ' font: 500 12px/' + BTN_H + 'px ' + FONT + '; color: #EEF0F6;'
+      + ' white-space: nowrap; letter-spacing: .02em; }',
+    '#xc-brand img { display: block; width: 16px; height: 16px; flex: none; border-radius: 4px; }',
     '#xc-menu-btn { position: fixed; top: 0; right: ' + AREA_W + 'px; width: ' + BTN_W + 'px;'
       + ' height: ' + BTN_H + 'px; z-index: 2147483421; -webkit-app-region: no-drag;'
       + ' border: 0; padding: 0; margin: 0; background: transparent; cursor: default;'
       + ' display: flex; align-items: center; justify-content: center; }',
-    '#xc-menu-btn:hover { background: rgba(34,41,51,.06); }',
-    '#xc-menu-btn:active { background: rgba(34,41,51,.10); }',
-    '#xc-menu-btn.xc-open { background: rgba(34,41,51,.06); }',
+    '#xc-menu-btn:hover { background: rgba(238,240,246,.10); }',
+    '#xc-menu-btn:active { background: rgba(238,240,246,.16); }',
+    '#xc-menu-btn.xc-open { background: rgba(238,240,246,.10); }',
 
     /* 下拉菜单 */
     '#xc-menu-catcher { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 2147483440; }',
@@ -61,11 +67,9 @@ const UI_JS = String.raw`(function () {
     '@supports not ((backdrop-filter: blur(2px)) or (-webkit-backdrop-filter: blur(2px))) {'
       + ' #xc-menu-panel { background: #222933; } }',
     '#xc-menu-panel.xc-show { opacity: 1; transform: translateY(0); }',
-    '.xc-menu-item { display: flex; align-items: center; gap: 10px; height: 36px; border-radius: 8px;'
+    '.xc-menu-item { display: flex; align-items: center; height: 36px; border-radius: 8px;'
       + ' padding: 0 10px; font: 400 14px/36px ' + FONT + '; color: #FAFBFD; cursor: default;'
       + ' user-select: none; -webkit-user-select: none; }',
-    '.xc-menu-item .xc-menu-ico { width: 16px; height: 16px; flex: none;'
-      + ' color: rgba(255,255,255,.9); display: flex; align-items: center; justify-content: center; }',
     '.xc-menu-item:hover, .xc-menu-item.xc-sel { background: rgba(255,255,255,.12); }',
     '.xc-menu-item.xc-disabled { opacity: .4; pointer-events: none; }',
     '.xc-menu-sep { height: 1px; background: rgba(255,255,255,.12); margin: 6px 8px; }',
@@ -186,10 +190,8 @@ const UI_JS = String.raw`(function () {
     return '<svg width="' + (size || 16) + '" height="' + (size || 16) + '" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">' + inner + '</svg>';
   }
   var ICO = {
-    dots: svg('<circle cx="3.6" cy="8" r="1.35" fill="#222933"/><circle cx="8" cy="8" r="1.35" fill="#222933"/><circle cx="12.4" cy="8" r="1.35" fill="#222933"/>'),
-    info: svg('<circle cx="8" cy="8" r="6.1" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="5" r=".95" fill="currentColor"/><rect x="7.3" y="7.1" width="1.4" height="4.1" rx=".7" fill="currentColor"/>'),
-    key: svg('<circle cx="5.6" cy="6.4" r="2.7" stroke="currentColor" stroke-width="1.3"/><path d="M7.7 8.5l4.9 4.9M10.9 11.7l1.5 1.5M9.3 10.1l1.5 1.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>'),
-    image: svg('<rect x="2.1" y="3.1" width="11.8" height="9.8" rx="1.8" stroke="currentColor" stroke-width="1.3"/><circle cx="5.5" cy="6.3" r="1.1" fill="currentColor"/><path d="M3.3 11.8l3.3-3.5 2.4 2.5 2-2 2.7 3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>'),
+    /* 「⋯」三点：浅背景色 #EEF0F6（深色标题栏上） */
+    dots: svg('<circle cx="3.6" cy="8" r="1.35" fill="#EEF0F6"/><circle cx="8" cy="8" r="1.35" fill="#EEF0F6"/><circle cx="12.4" cy="8" r="1.35" fill="#EEF0F6"/>'),
     download: svg('<path d="M8 2.6v7.6M4.8 7l3.2 3.2L11.2 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.8 12.6h10.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>', 18),
     pause: svg('<rect x="4.4" y="3.4" width="2.6" height="9.2" rx="1" fill="currentColor"/><rect x="9" y="3.4" width="2.6" height="9.2" rx="1" fill="currentColor"/>', 18),
     check: svg('<path d="M3.4 8.4l3.2 3.2 6-6.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>', 18),
@@ -200,10 +202,22 @@ const UI_JS = String.raw`(function () {
   function shell(fn) { return function () { try { return window.xcShell[fn].apply(null, arguments); } catch (e) { return Promise.reject(e); } }; }
   var hasShell = function () { return !!window.xcShell; };
 
-  /* ---------------- 标题栏与「⋯」按钮 ---------------- */
+  /* ---------------- 标题栏（品牌 icon+标题）、「⋯」按钮 ---------------- */
   var titlebar = el('div');
   titlebar.id = 'xc-titlebar';
   document.body.appendChild(titlebar);
+
+  var brand = el('div');
+  brand.id = 'xc-brand';
+  if (cfg.icon) {
+    var brandIco = el('img');
+    brandIco.src = cfg.icon;
+    brandIco.alt = '';
+    brandIco.draggable = false;
+    brand.appendChild(brandIco);
+  }
+  brand.appendChild(el('span', null, '小葱收藏册'));
+  titlebar.appendChild(brand);
 
   var menuBtn = el('button');
   menuBtn.id = 'xc-menu-btn';
@@ -241,19 +255,17 @@ const UI_JS = String.raw`(function () {
   function buildPanel() {
     panel.innerHTML = '';
     menuItems = [];
+    /* PRD 1.0.8：下拉菜单去掉图标，仅文案 */
     var defs = [
-      { key: 'about', text: '关于', ico: ICO.info },
+      { key: 'about', text: '关于' },
       { sep: true },
-      { key: 'feishu', text: '配置飞书', ico: ICO.key },
-      { key: 'bigimg', text: '大图加载', ico: ICO.image, needReady: true }
+      { key: 'feishu', text: '配置飞书' },
+      { key: 'bigimg', text: '大图加载', needReady: true }
     ];
     defs.forEach(function (d) {
       if (d.sep) { panel.appendChild(el('div', 'xc-menu-sep')); return; }
       var it = el('div', 'xc-menu-item');
       it.setAttribute('role', 'menuitem');
-      var ico = el('span', 'xc-menu-ico');
-      ico.innerHTML = d.ico;
-      it.appendChild(ico);
       it.appendChild(el('span', null, d.text));
       var disabled = !!(d.needReady && !dataReady());
       if (disabled) { it.classList.add('xc-disabled'); it.setAttribute('aria-disabled', 'true'); }
@@ -825,6 +837,19 @@ const UI_JS = String.raw`(function () {
   return true;
 })();`;
 
+/** 读取随包图标并转 data URL（读失败返回空串，标题栏只显示文字） */
+let cachedIcon = null;
+function appIconDataUrl() {
+  if (cachedIcon !== null) return cachedIcon;
+  try {
+    const buf = require('fs').readFileSync(require('path').join(__dirname, 'app-icon.png'));
+    cachedIcon = 'data:image/png;base64,' + buf.toString('base64');
+  } catch (e) {
+    cachedIcon = '';
+  }
+  return cachedIcon;
+}
+
 /** 把外壳 UI 注入指定窗口（页面每次加载后调用；重复调用安全） */
 async function install(wc) {
   if (!wc || wc.isDestroyed()) return false;
@@ -832,7 +857,9 @@ async function install(wc) {
     tb: C.TITLEBAR_H,
     btnW: C.MENU_BTN.W,
     btnH: C.MENU_BTN.H,
-    areaW: C.MENU_BTN.AREA_W
+    areaW: C.MENU_BTN.AREA_W,
+    /* 标题栏左上品牌图标（随 asar 打包的 64×64 PNG，data URL 下发，离线可用） */
+    icon: appIconDataUrl()
   };
   try {
     await wc.executeJavaScript('window.__xcShellCfg = ' + JSON.stringify(cfg) + ';');

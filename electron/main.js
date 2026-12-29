@@ -172,10 +172,11 @@ async function boot() {
     show: false,
     title: '小葱收藏册',
     backgroundColor: '#EEF0F6',
-    /* PRD 1.0.7 §2 修订1：系统默认标题栏（不设自定义高度），叠加系统三按钮；
-       外壳自绘「⋯」菜单按钮由 shell-ui.js 注入网页内容区右上角 */
+    /* PRD 1.0.7 §2 修订1：系统标题栏（不设自定义高度），叠加系统三按钮；
+       外壳自绘品牌（icon+标题）与「⋯」菜单按钮由 shell-ui.js 注入；
+       PRD 1.0.8：外框改标题色 #222933，系统三按钮符号改浅背景色 #EEF0F6 */
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#EEF0F6', symbolColor: '#222933' },
+    titleBarOverlay: { color: '#222933', symbolColor: '#EEF0F6' },
     autoHideMenuBar: true,
     webPreferences: {
       contextIsolation: true,
@@ -656,7 +657,7 @@ async function runUpdateSmoke() {
 }
 
 /* ---------- UI 证据冒烟（--smoke-ui，仅开发/测试）：修订1 标题栏与「⋯」菜单、
-   §3/§4/§5 弹窗、toast 的截图与断言。截图落 .dev\ui-smoke-1.0.7\，结果打 UI_SMOKE_RESULT。
+   §3/§4/§5 弹窗、toast 的截图与断言。截图落 .dev\ui-smoke-1.0.8\，结果打 UI_SMOKE_RESULT。
    飞书路径用假凭据 + XC_FEISHU_TEST_FAKE 注入；大图加载在数据未就绪时用数据桩截版式。 ---------- */
 async function runUiSmoke() {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -664,10 +665,16 @@ async function runUiSmoke() {
   const checks = [];
   const check = (name, cond, detail) => checks.push({ name, ok: !!cond, detail: detail === undefined ? '' : String(detail) });
   const shot = async name => {
-    const dir = path.join(app.getAppPath(), '.dev', 'ui-smoke-1.0.7');
+    const dir = path.join(app.getAppPath(), '.dev', 'ui-smoke-1.0.8');
     fs.mkdirSync(dir, { recursive: true });
     const p = path.join(dir, name);
-    fs.writeFileSync(p, (await win.webContents.capturePage()).toPNG());
+    /* mac 无头下 capturePage 偶发 UnknownVizError：重试两次再放弃 */
+    let img = null;
+    for (let i = 0; i < 3 && !img; i++) {
+      try { img = await win.webContents.capturePage(); } catch (e) { await sleep(350); }
+    }
+    if (!img) throw new Error('capturePage 失败：' + name);
+    fs.writeFileSync(p, img.toPNG());
     shots.push(p);
     return p;
   };
@@ -683,6 +690,32 @@ async function runUiSmoke() {
     await sleep(1200);
     check('外壳 UI 已注入', await js('!!window.__xcShellUI'));
 
+    /* ---- 1.0.8：深色标题栏 + 左上品牌（icon+标题）+ 浅色「⋯」---- */
+    const chrome = await js(`(() => {
+      const tb = document.getElementById('xc-titlebar');
+      const brand = document.getElementById('xc-brand');
+      const img = brand ? brand.querySelector('img') : null;
+      const txt = brand ? brand.querySelector('span') : null;
+      const dots = document.querySelector('#xc-menu-btn svg circle');
+      return {
+        tbBg: tb ? getComputedStyle(tb).backgroundColor : '',
+        tbH: tb ? Math.round(tb.getBoundingClientRect().height) : 0,
+        brand: brand ? {
+          text: txt ? txt.textContent : '',
+          color: getComputedStyle(brand).color,
+          left: Math.round(brand.getBoundingClientRect().left),
+          imgOk: !!img && img.complete && img.naturalWidth > 0
+        } : null,
+        dotsFill: dots ? dots.getAttribute('fill') : ''
+      };
+    })()`);
+    check('1.0.8 标题栏深色底 #222933', chrome.tbBg === 'rgb(34, 41, 51)' && chrome.tbH === 32, chrome.tbBg + ' h=' + chrome.tbH);
+    check('1.0.8 标题栏左上品牌：icon 已加载 + 「小葱收藏册」浅背景色',
+      chrome.brand && chrome.brand.imgOk && chrome.brand.text === '小葱收藏册'
+      && chrome.brand.color === 'rgb(238, 240, 246)' && chrome.brand.left === 12,
+      JSON.stringify(chrome.brand));
+    check('1.0.8 「⋯」三点改浅背景色 #EEF0F6', chrome.dotsFill === '#EEF0F6', chrome.dotsFill);
+
     /* ---- 阶段 A：首启加载页（无 res\web）——修订1 要求的新截图之一 ---- */
     if (bootstrapping) {
       await shot('ui-loading.png');
@@ -692,11 +725,13 @@ async function runUiSmoke() {
         const panel = document.getElementById('xc-menu-panel');
         const items = [...panel.querySelectorAll('.xc-menu-item')];
         return { open: panel.style.display !== 'none', texts: items.map(i => i.textContent.trim()),
-                 bigimgDisabled: !!(items[2] && items[2].classList.contains('xc-disabled')) };
+                 bigimgDisabled: !!(items[2] && items[2].classList.contains('xc-disabled')),
+                 icoCount: panel.querySelectorAll('.xc-menu-ico, .xc-menu-item svg, .xc-menu-item img').length };
       })()`);
       await shot('ui-loading-menu.png');
       check('加载页菜单展开：关于/配置飞书/大图加载', menu.open && menu.texts.join(',') === '关于,配置飞书,大图加载', menu.texts.join(','));
       check('加载页（数据未就绪）：大图加载置灰', menu.bigimgDisabled === true);
+      check('1.0.8 菜单项无图标（仅文案）', menu.icoCount === 0, menu.icoCount);
       return finishUiSmoke(shots, checks);
     }
 
@@ -718,21 +753,27 @@ async function runUiSmoke() {
     if (geo.lockVisible) check('锁屏位于标题栏下方（top 32px）', geo.lockTop === '32px', geo.lockTop);
     await shot(geo.lockVisible ? 'ui-lock.png' : 'ui-page.png');
 
-    /* ---- hover 态：真实鼠标移入「⋯」按钮 ---- */
+    /* ---- hover 态：真实鼠标移入「⋯」按钮（先聚焦窗口，:hover 才稳定触发） ---- */
+    try { win.show(); win.focus(); } catch (e) { /* 忽略 */ }
+    await sleep(250);
     const c = await js(`(() => {
       const r = document.getElementById('xc-menu-btn').getBoundingClientRect();
       return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
     })()`);
+    win.webContents.sendInputEvent({ type: 'mouseMove', x: c.x - 2, y: c.y });
+    await sleep(120);
     win.webContents.sendInputEvent({ type: 'mouseMove', x: c.x, y: c.y });
     await sleep(350);
     const hoverBg = await js("getComputedStyle(document.getElementById('xc-menu-btn')).backgroundColor");
-    check('hover 背景 rgba(34,41,51,.06)', hoverBg === 'rgba(34, 41, 51, 0.06)', hoverBg);
+    check('hover 背景 rgba(238,240,246,.10)（深色标题栏上）', hoverBg === 'rgba(238, 240, 246, 0.1)', hoverBg);
     await shot('ui-menu-btn-hover.png');
 
     /* ---- 菜单展开 + 键盘选择 ---- */
     await js("document.getElementById('xc-menu-btn').click(); true");
     await sleep(400);
     await shot('ui-menu-open.png');
+    const menuIco = await js("document.querySelectorAll('#xc-menu-panel .xc-menu-ico, #xc-menu-panel .xc-menu-item svg, #xc-menu-panel .xc-menu-item img').length");
+    check('1.0.8 菜单项无图标（仅文案）', menuIco === 0, menuIco);
     await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); true");
     await sleep(200);
     const sel = await js(`(() => {
@@ -905,7 +946,7 @@ function finishUiSmoke(shots, checks) {
   const result = { version: PKG.version, pass: checks.length - failed.length, fail: failed.length, shots, checks };
   /* 结果先落盘再打日志：mac 上 app.exit 偶发不退出时证据不丢 */
   try {
-    const dir = path.join(app.getAppPath(), '.dev', 'ui-smoke-1.0.7');
+    const dir = path.join(app.getAppPath(), '.dev', 'ui-smoke-1.0.8');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'result-' + Date.now() + '.json'), JSON.stringify(result, null, 2));
   } catch (e) { /* 忽略 */ }
